@@ -1409,14 +1409,16 @@ struct r5r_output {
              std::vector<int> cutoffs_min,
              std::string const& decay_spec,
              std::vector<std::vector<double>> opportunities,
-             std::vector<std::string> opportunity_names)
+             std::vector<std::string> opportunity_names,
+             bool const write_ttm = true)
       : n_dests_{n_dests},
         n_deps_{n_deps},
         percentiles_{std::move(percentiles)},
         cutoffs_min_{std::move(cutoffs_min)},
         decay_{r5::decay::parse(decay_spec)},
         opportunities_{std::move(opportunities)},
-        opportunity_names_{std::move(opportunity_names)} {
+        opportunity_names_{std::move(opportunity_names)},
+        write_ttm_{write_ttm} {
     for (auto const pc : percentiles_) {
       pct_idx_.push_back(r5::percentile_index(static_cast<int>(n_deps_), pc));
     }
@@ -1424,14 +1426,17 @@ struct r5r_output {
       zero_points_.push_back(decay_.reaches_zero_at(c * 60));
     }
     fs::create_directories(dir);
-    ttm_.open(dir / "ttm.bin", std::ios::binary);
-    ttm_.write("VRR5TTM1", 8);
-    auto const hdr = std::array<std::uint32_t, 4>{
-        1U, n_dests_, static_cast<std::uint32_t>(percentiles_.size()), n_deps_};
-    ttm_.write(reinterpret_cast<char const*>(hdr.data()), sizeof(hdr));
-    for (auto const pc : percentiles_) {
-      auto const d = static_cast<double>(pc);
-      ttm_.write(reinterpret_cast<char const*>(&d), sizeof(d));
+    if (write_ttm_) {
+      ttm_.open(dir / "ttm.bin", std::ios::binary);
+      ttm_.write("VRR5TTM1", 8);
+      auto const hdr = std::array<std::uint32_t, 4>{
+          1U, n_dests_, static_cast<std::uint32_t>(percentiles_.size()),
+          n_deps_};
+      ttm_.write(reinterpret_cast<char const*>(hdr.data()), sizeof(hdr));
+      for (auto const pc : percentiles_) {
+        auto const d = static_cast<double>(pc);
+        ttm_.write(reinterpret_cast<char const*>(&d), sizeof(d));
+      }
     }
     acc_.open(dir / "accessibility.csv");
     acc_ << "origin,opportunity,percentile,cutoff,accessibility\n";
@@ -1498,17 +1503,21 @@ struct r5r_output {
       }
     }
     auto const lock = std::lock_guard{mutex_};
-    ttm_.write(reinterpret_cast<char const*>(&o), sizeof(o));
-    ttm_.write(
-        reinterpret_cast<char const*>(ttm.data()),
-        static_cast<std::streamsize>(ttm.size() * sizeof(std::uint16_t)));
+    if (write_ttm_) {
+      ttm_.write(reinterpret_cast<char const*>(&o), sizeof(o));
+      ttm_.write(
+          reinterpret_cast<char const*>(ttm.data()),
+          static_cast<std::streamsize>(ttm.size() * sizeof(std::uint16_t)));
+    }
     acc_ << lines;
   }
 
   void close() {
-    ttm_.close();
+    if (write_ttm_) {
+      ttm_.close();
+    }
     acc_.close();
-    if (!ttm_ || !acc_) {
+    if ((write_ttm_ && !ttm_) || !acc_) {
       throw std::runtime_error("r5r write failed");
     }
   }
@@ -1518,6 +1527,7 @@ struct r5r_output {
   r5::decay decay_;
   std::vector<std::vector<double>> opportunities_;
   std::vector<std::string> opportunity_names_;
+  bool write_ttm_;
   std::vector<int> pct_idx_, zero_points_;
   std::ofstream ttm_, acc_;
   std::mutex mutex_;
@@ -1630,6 +1640,10 @@ int cmd_r5r_reduce(args const& a) {
     decay_spec = a.str("decay", "step");
     opportunities = read_opportunities(a, n_dests);
   }
+  auto const no_ttm = a.has("r5r-no-ttm");
+  if (no_ttm && opportunities.values_.empty()) {
+    throw std::runtime_error("--r5r-no-ttm requires --opportunities");
+  }
   a.check_all_used();
   auto out = r5r_output{dir,
                         n_dests,
@@ -1638,7 +1652,8 @@ int cmd_r5r_reduce(args const& a) {
                         cutoffs_min,
                         decay_spec,
                         opportunities.values_,
-                        opportunities.names_};
+                        opportunities.names_,
+                        !no_ttm};
   auto const block = static_cast<std::size_t>(n_deps) * n_dests;
   // optional transfers (u8) and egress-stop (u32) blocks, read and discarded
   auto const extra =
@@ -1915,6 +1930,13 @@ int cmd_route(args const& a) {
   auto cutoffs_min = std::vector<int>{};
   auto opportunities = opportunity_data{};
   auto decay_spec = std::string{"step"};
+  // --r5r-no-ttm: accessibility.csv only (full-origin runs where ttm.bin, n
+  // origins x n destinations x n percentiles u16, would not fit)
+  auto const r5r_no_ttm = a.has("r5r-no-ttm");
+  if (r5r_no_ttm && (!emit_r5r || !a.has("opportunities"))) {
+    throw std::runtime_error(
+        "--r5r-no-ttm requires --r5r-out and --opportunities");
+  }
   if (emit_r5r) {
     percentiles = parse_strictly_increasing(a.str("percentiles", "50"), 1, 100,
                                             "percentiles");
@@ -1999,7 +2021,8 @@ int cmd_route(args const& a) {
   auto r5r = std::optional<r5r_output>{};
   if (emit_r5r) {
     r5r.emplace(r5r_dir, n_dests, dep_count, percentiles, cutoffs_min,
-                decay_spec, opportunities.values_, opportunities.names_);
+                decay_spec, opportunities.values_, opportunities.names_,
+                !r5r_no_ttm);
   }
 
   // The travel-time buffer uses the narrowest record type (u8 for caps <= 253,
@@ -2229,6 +2252,7 @@ int cmd_route(args const& a) {
       "\"peak_rss_kb\":{},\"n_locations\":{},\"reuse_state\":{},\"nigiri_"
       "reusable_one_to_all\":{},"
       "\"pin_threads\":{},\"allowed_cpus\":\"{}\",\"range\":{},"
+      "\"r5r_no_ttm\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
       "finish_thread_ms\":{:.3f}}}",
       kFormatVersion, target_stops ? "stops" : "dests", egress_rounds,
@@ -2237,7 +2261,7 @@ int cmd_route(args const& a) {
       conn_ms, route_ms, kernel_ns.load() / 1e6, reduce_ns.load() / 1e6,
       write_ns.load() / 1e6, peak_rss_kb(), tt.n_locations(), reuse_state,
       kHasReusableOneToAll<n::timetable>, pin_threads, fmt::join(cpus, " "),
-      range, reuse_init_ns.load() / 1e6, reuse_scan_ns.load() / 1e6,
+      range, r5r_no_ttm, reuse_init_ns.load() / 1e6, reuse_scan_ns.load() / 1e6,
       reuse_finish_ns.load() / 1e6);
   if (!timing_path.empty()) {
     auto tj = std::ofstream{timing_path};

@@ -27,7 +27,7 @@ motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A
                                [--origin-from I --origin-to J | --origin-list I,J,..] [--with-transfers] [--with-egress-stop] \
                                [--threads T] [--pin-threads] [--reuse-state] [--range] [--discard] [--out stream.bin] [--timing-json t.json] \
                                [--r5r-out DIR [--percentiles P,..] [--opportunities cells.csv --opportunity-columns C,.. \
-                                --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD]]]
+                                --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD] [--r5r-no-ttm]]]
 ```
 
 ### `stops`
@@ -205,6 +205,9 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
     n_departures, `f64` percentiles[]. Then, per origin in completion order: `u32`
     origin and `u16` minutes [n_dests][n_percentiles], with 65535 for unreached.
   - `accessibility.csv`: `origin,opportunity,percentile,cutoff,accessibility`.
+  - `--r5r-no-ttm` (requires `--opportunities`) writes `accessibility.csv` only,
+    for full-origin runs where `ttm.bin` (origins × destinations × percentiles
+    `u16`) would not fit. The accessibility values are unchanged.
 - **`motis-accessibility r5r-reduce --stream S.bin --r5r-out DIR ...`** computes
   the same two files from a raw `route --out` stream, with the same options. It is
   the output-equivalent "raw stream + reducer" path.
