@@ -40,11 +40,17 @@
 #include "fmt/ranges.h"
 
 #include "utl/init_from.h"
+#include "utl/to_vec.h"
+#include "utl/zip.h"
 
 #include "geo/latlng.h"
 
 #include "osr/location.h"
+#include "osr/lookup.h"
+#include "osr/platforms.h"
 #include "osr/routing/profile.h"
+#include "osr/routing/route.h"
+#include "osr/routing/with_profile.h"
 
 #include "nigiri/for_each_meta.h"
 #include "nigiri/location_routes.h"
@@ -61,6 +67,10 @@
 #include "motis/endpoints/one_to_many.h"
 #include "motis/endpoints/routing.h"
 #include "motis/gbfs/routing_data.h"
+#include "motis/get_stops_with_traffic.h"
+#include "motis/match_platforms.h"
+#include "motis/osr/max_distance.h"
+#include "motis/osr/mode_to_profile.h"
 #include "motis/osr/parameters.h"
 #include "motis/place.h"
 #include "motis/rental_options.h"
@@ -85,6 +95,49 @@ using clock_t_ = std::chrono::steady_clock;
 double ms_since(clock_t_::time_point const t) {
   return std::chrono::duration<double, std::milli>(clock_t_::now() - t).count();
 }
+
+std::uint64_t ns_between(clock_t_::time_point const a,
+                         clock_t_::time_point const b) {
+  return static_cast<std::uint64_t>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count());
+}
+
+// Stage timers (--stage-timers): named nanosecond sums, accumulated per worker
+// and added up once at the end, so the hot loops only read the clock between
+// stages (a few calls per point or origin).
+struct stage_ns {
+  explicit stage_ns(std::vector<std::string> names)
+      : names_{std::move(names)}, ns_(names_.size(), 0U) {}
+  void add(stage_ns const& o) {
+    for (auto i = 0U; i != ns_.size(); ++i) {
+      ns_[i] += o.ns_[i];
+    }
+  }
+  std::string json() const {
+    auto s = std::string{};
+    for (auto i = 0U; i != ns_.size(); ++i) {
+      s += fmt::format("{}\"{}_thread_ms\":{:.3f}", i == 0U ? "" : ",",
+                       names_[i], static_cast<double>(ns_[i]) / 1e6);
+    }
+    return s;
+  }
+  std::vector<std::string> names_;
+  std::vector<std::uint64_t> ns_;
+};
+
+// Mid-stage clock reads for one worker: lap(i) adds the time since the previous
+// lap (or start) to stage i.
+struct lap_timer {
+  explicit lap_timer(stage_ns& s) : s_{s}, t_{clock_t_::now()} {}
+  void lap(std::size_t const i) {
+    auto const now = clock_t_::now();
+    s_.ns_[i] += ns_between(t_, now);
+    t_ = now;
+  }
+  void reset() { t_ = clock_t_::now(); }
+  stage_ns& s_;
+  clock_t_::time_point t_;
+};
 
 // CPUs this process may run on (the job's cpuset), ascending.
 std::vector<int> allowed_cpus() {
@@ -952,6 +1005,72 @@ int cmd_export_tt(args const& a) {
   return 0;
 }
 
+// ------------------------------------- OSR connectors, instrumented (WALK)
+// --stage-timers: the WALK / FOOT branch of motis::ep::get_offsets
+// (src/endpoints/routing.cc, handle_mode without rental, real-time or
+// wheelchair state) written out step by step, so each step can be timed: stop
+// lookup (stops with traffic within the walking radius, and their OSR
+// locations), match of the query point onto the street network, reverse
+// platform way matches of the near stops, the one-to-many walking search, and
+// collecting the offsets. The connector CSV must be byte-identical to the stock
+// call; the launcher checks this.
+enum connector_stage : std::size_t {
+  kStopLookup,
+  kPointMatch,
+  kStopMatch,
+  kWalkSearch,
+  kCollect
+};
+
+std::vector<n::routing::offset> timed_walk_offsets(
+    motis::ep::routing const& r,
+    osr::location const& pos,
+    osr::direction const dir,
+    motis::osr_parameters const& osr_params,
+    std::chrono::seconds const max,
+    double const max_matching_distance,
+    stage_ns& st) {
+  auto lt = lap_timer{st};
+  auto const profile = motis::to_profile(
+      motis::api::ModeEnum::WALK, motis::api::PedestrianProfileEnum::FOOT,
+      motis::api::ElevationCostsEnum::NONE);
+  auto const max_dist = motis::get_max_distance(profile, osr_params, max);
+  auto const near_stops = motis::get_stops_with_traffic(
+      *r.tt_, nullptr, *r.loc_tree_, pos, max_dist);
+  auto const near_stop_locations =
+      utl::to_vec(near_stops, [&](n::location_idx_t const l) {
+        return osr::location{.pos_ = r.tt_->locations_.coordinates_[l],
+                             .lvl_ = r.pl_->get_level(*r.w_, (*r.matches_)[l])};
+      });
+  auto const params = motis::to_profile_parameters(profile, osr_params);
+  lt.lap(kStopLookup);
+  auto pos_match = osr::match_result{};
+  r.l_->match(params, pos, false, dir, max_matching_distance, nullptr, profile,
+              {}, pos_match);
+  lt.lap(kPointMatch);
+  auto const stop_matches = motis::get_reverse_platform_way_matches(
+      *r.l_, r.way_matches_, profile, near_stops, near_stop_locations, dir,
+      max_matching_distance);
+  lt.lap(kStopMatch);
+  auto const state = osr::route_one_to_many(
+      params, *r.w_, *r.l_, profile, pos, near_stop_locations,
+      pos_match[osr::match_idx_t{0U}], stop_matches, max, dir, nullptr, nullptr,
+      r.elevations_);
+  auto const& paths = state->results();
+  lt.lap(kWalkSearch);
+  auto offsets = std::vector<n::routing::offset>{};
+  for (auto const [p, l] : utl::zip(paths, near_stops)) {
+    if (p.has_value()) {
+      offsets.emplace_back(l,
+                           n::duration_t{static_cast<n::duration_t::rep>(
+                               std::ceil(p->duration_.count() / 60.0))},
+                           0U);
+    }
+  }
+  lt.lap(kCollect);
+  return offsets;
+}
+
 // ------------------------------------------------- OSR connectors (stock)
 int cmd_connectors(args const& a) {
   auto const l = loaded{a.str("data")};
@@ -991,8 +1110,17 @@ int cmd_connectors(args const& a) {
   auto const n_threads =
       static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
   auto const out_path = a.str("out");
+  auto const stage_timers = a.has("stage-timers");
+  auto const timing_path = a.str("timing-json", "");
+  if (stage_timers && a.has("stop-points")) {
+    throw std::runtime_error("--stage-timers supports --points only");
+  }
   a.check_all_used();
 
+  auto const stage_names = std::vector<std::string>{
+      "stop_lookup", "point_match", "stop_match", "walk_search", "collect"};
+  auto stages = stage_ns{stage_names};
+  auto stages_mutex = std::mutex{};
   auto const t = clock_t_::now();
   auto results = std::vector<std::vector<n::routing::offset>>(points.size());
   auto next = std::atomic_size_t{0U};
@@ -1000,7 +1128,13 @@ int cmd_connectors(args const& a) {
     auto gbfs_rd = motis::gbfs::gbfs_routing_data{r->w_, r->l_,
                                                   std::atomic_load(&r->gbfs_)};
     auto stats = std::map<std::string, std::uint64_t>{};
+    auto local = stage_ns{stage_names};
     for (auto i = next++; i < points.size(); i = next++) {
+      if (stage_timers) {
+        results[i] = timed_walk_offsets(*r, std::get<osr::location>(points[i]),
+                                        dir, params, max, max_matching, local);
+        continue;
+      }
       results[i] =
           r->get_offsets(nullptr, points[i], dir, {motis::api::ModeEnum::WALK},
                          motis::rental_options{}, params,
@@ -1008,6 +1142,8 @@ int cmd_connectors(args const& a) {
                          motis::api::ElevationCostsEnum::NONE, max,
                          max_matching, gbfs_rd, stats);
     }
+    auto const lock = std::lock_guard{stages_mutex};
+    stages.add(local);
   };
   auto threads = std::vector<std::thread>{};
   for (auto i = 0U; i != std::max(1U, n_threads); ++i) {
@@ -1016,6 +1152,8 @@ int cmd_connectors(args const& a) {
   for (auto& th : threads) {
     th.join();
   }
+  auto const compute_ms = ms_since(t);
+  auto const t_out = clock_t_::now();
   auto out = std::ofstream{out_path};
   out << "point,stop,minutes\n";
   auto n = std::size_t{0U};
@@ -1036,11 +1174,29 @@ int cmd_connectors(args const& a) {
       ++n;
     }
   }
+  out.close();
+  if (!out) {
+    throw std::runtime_error("write failed");
+  }
+  auto const output_ms = ms_since(t_out);
   fmt::println(stderr,
                "connectors: dir={} points={} connectors={} load_ms={:.1f} "
                "compute_ms={:.1f} peak_rss_kb={}",
-               dir_str, points.size(), n, l.load_ms_, ms_since(t),
+               dir_str, points.size(), n, l.load_ms_, compute_ms + output_ms,
                peak_rss_kb());
+  auto const json = fmt::format(
+      "{{\"tool\":\"motis-accessibility connectors\",\"dir\":\"{}\","
+      "\"points\":{},\"connectors\":{},\"threads\":{},\"stage_timers\":{},"
+      "\"load_ms\":{:.3f},\"compute_wall_ms\":{:.3f},\"output_ms\":{:.3f},"
+      "\"peak_rss_kb\":{}{}{}}}",
+      dir_str, points.size(), n, n_threads, stage_timers, l.load_ms_,
+      compute_ms, output_ms, peak_rss_kb(), stage_timers ? "," : "",
+      stage_timers ? stages.json() : std::string{});
+  if (!timing_path.empty()) {
+    auto tj = std::ofstream{timing_path};
+    tj << json << '\n';
+  }
+  fmt::println(stderr, "{}", json);
   return 0;
 }
 
@@ -1060,15 +1216,69 @@ int cmd_direct(args const& a) {
   auto const n_threads =
       static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
   auto const out_path = a.str("out");
+  auto const stage_timers = a.has("stage-timers");
+  auto const timing_path = a.str("timing-json", "");
   a.check_all_used();
 
+  // --stage-timers: candidate selection (straight-line radius), then
+  // motis::ep::one_to_many_direct (WALK) written out as osr::route does it:
+  // match the origin, match every candidate destination, one-to-many walking
+  // search. Output must be byte-identical to the stock call.
+  auto const stage_names = std::vector<std::string>{
+      "candidates", "point_match", "dest_match", "walk_search", "collect"};
+  auto stages = stage_ns{stage_names};
+  auto stages_mutex = std::mutex{};
+  auto const profile = motis::to_profile(
+      motis::api::ModeEnum::WALK, motis::api::PedestrianProfileEnum::FOOT,
+      motis::api::ElevationCostsEnum::NONE);
   auto const t = clock_t_::now();
   auto results =
       std::vector<std::vector<std::pair<std::uint32_t, std::uint16_t>>>(
           origins.size());
   auto next = std::atomic_size_t{0U};
+  auto timed_direct = [&](geo::latlng const& origin,
+                          std::vector<osr::location> const& many,
+                          lap_timer& lt) {
+    auto const pp = motis::to_profile_parameters(profile, params);
+    auto const from = osr::location{origin, osr::kNoLevel};
+    auto from_m = osr::match_result{};
+    auto to_m = osr::match_result{};
+    auto const do_match = [&](bool const dests_too) {
+      osr::with_profile(profile, [&]<osr::Profile P>(P&&) {
+        auto const& x = std::get<typename P::parameters>(pp);
+        if (!dests_too) {
+          r->l_->template match<P>(x, from, false, osr::direction::kForward,
+                                   max_matching, nullptr, from_m);
+          return;
+        }
+        for (auto const& d : many) {
+          r->l_->template match<P>(x, d, true, osr::direction::kForward,
+                                   max_matching, nullptr, to_m);
+        }
+      });
+    };
+    do_match(false);
+    lt.lap(1U);
+    auto const from_match = from_m[osr::match_idx_t{0U}];
+    if (from_match.empty()) {
+      return std::vector<std::optional<osr::path>>(many.size());
+    }
+    do_match(true);
+    lt.lap(2U);
+    auto const state = osr::route_one_to_many(
+        pp, *r->w_, *r->l_, profile, from, many, from_match, to_m,
+        std::chrono::seconds{
+            static_cast<std::chrono::seconds::rep>(max_seconds)},
+        osr::direction::kForward, nullptr, nullptr, r->elevations_);
+    auto paths = state->results();
+    lt.lap(3U);
+    return paths;
+  };
   auto worker = [&]() {
+    auto local = stage_ns{stage_names};
+    auto lt = lap_timer{local};
     for (auto i = next++; i < origins.size(); i = next++) {
+      lt.reset();
       auto cand = std::vector<std::uint32_t>{};
       auto many = std::vector<osr::location>{};
       for (auto j = 0U; j != dests.size(); ++j) {
@@ -1077,7 +1287,20 @@ int cmd_direct(args const& a) {
           many.push_back(osr::location{dests[j], osr::kNoLevel});
         }
       }
+      lt.lap(0U);
       if (many.empty()) {
+        continue;
+      }
+      if (stage_timers) {
+        auto const paths = timed_direct(origins[i], many, lt);
+        for (auto k = 0U; k != paths.size(); ++k) {
+          if (paths[k].has_value()) {
+            results[i].emplace_back(
+                cand[k], static_cast<std::uint16_t>(
+                             std::ceil(paths[k]->duration_.count() / 60.0)));
+          }
+        }
+        lt.lap(4U);
         continue;
       }
       auto const res = motis::ep::one_to_many_direct(
@@ -1094,6 +1317,8 @@ int cmd_direct(args const& a) {
         }
       }
     }
+    auto const lock = std::lock_guard{stages_mutex};
+    stages.add(local);
   };
   auto threads = std::vector<std::thread>{};
   for (auto i = 0U; i != std::max(1U, n_threads); ++i) {
@@ -1102,6 +1327,8 @@ int cmd_direct(args const& a) {
   for (auto& th : threads) {
     th.join();
   }
+  auto const compute_ms = ms_since(t);
+  auto const t_out = clock_t_::now();
   auto out = std::ofstream{out_path};
   out << "point,stop,minutes\n";  // "stop" column holds the destination index
   auto n = std::size_t{0U};
@@ -1111,8 +1338,25 @@ int cmd_direct(args const& a) {
       ++n;
     }
   }
+  out.close();
+  if (!out) {
+    throw std::runtime_error("write failed");
+  }
+  auto const output_ms = ms_since(t_out);
   fmt::println(stderr, "direct: origins={} dests={} pairs={} compute_ms={:.1f}",
-               origins.size(), dests.size(), n, ms_since(t));
+               origins.size(), dests.size(), n, compute_ms + output_ms);
+  auto const json = fmt::format(
+      "{{\"tool\":\"motis-accessibility direct\",\"origins\":{},"
+      "\"dests\":{},\"pairs\":{},\"threads\":{},\"stage_timers\":{},"
+      "\"load_ms\":{:.3f},\"compute_wall_ms\":{:.3f},\"output_ms\":{:.3f},"
+      "\"peak_rss_kb\":{},{}}}",
+      origins.size(), dests.size(), n, n_threads, stage_timers, l.load_ms_,
+      compute_ms, output_ms, peak_rss_kb(), stages.json());
+  if (!timing_path.empty()) {
+    auto tj = std::ofstream{timing_path};
+    tj << json << '\n';
+  }
+  fmt::println(stderr, "{}", json);
   return 0;
 }
 
@@ -1442,10 +1686,20 @@ struct r5r_output {
     acc_ << "origin,opportunity,percentile,cutoff,accessibility\n";
   }
 
+  // Per-call stage times of origin(): percentiles and accessibility, row
+  // formatting, writing (including the wait for the output lock).
+  struct times {
+    std::uint64_t reduce_ns_{}, format_ns_{}, write_ns_{};
+  };
+
   // buf: n_deps x n_dests travel minutes (departure-major), `unreachable` =
   // none
   template <typename T>
-  void origin(std::uint32_t const o, T const* buf, T const unreachable) {
+  void origin(std::uint32_t const o,
+              T const* buf,
+              T const unreachable,
+              times* const st = nullptr) {
+    auto const t0 = clock_t_::now();
     auto const n_p = percentiles_.size();
     auto ttm =
         std::vector<std::uint16_t>(static_cast<std::size_t>(n_dests_) * n_p);
@@ -1491,6 +1745,7 @@ struct r5r_output {
         }
       }
     }
+    auto const t1 = clock_t_::now();
     auto lines = std::string{};
     for (auto oi = 0U; oi != opportunities_.size(); ++oi) {
       for (auto pi = 0U; pi != n_p; ++pi) {
@@ -1502,14 +1757,23 @@ struct r5r_output {
         }
       }
     }
-    auto const lock = std::lock_guard{mutex_};
-    if (write_ttm_) {
-      ttm_.write(reinterpret_cast<char const*>(&o), sizeof(o));
-      ttm_.write(
-          reinterpret_cast<char const*>(ttm.data()),
-          static_cast<std::streamsize>(ttm.size() * sizeof(std::uint16_t)));
+    auto const t2 = clock_t_::now();
+    {
+      auto const lock = std::lock_guard{mutex_};
+      if (write_ttm_) {
+        ttm_.write(reinterpret_cast<char const*>(&o), sizeof(o));
+        ttm_.write(
+            reinterpret_cast<char const*>(ttm.data()),
+            static_cast<std::streamsize>(ttm.size() * sizeof(std::uint16_t)));
+      }
+      acc_ << lines;
     }
-    acc_ << lines;
+    if (st != nullptr) {
+      auto const t3 = clock_t_::now();
+      st->reduce_ns_ += ns_between(t0, t1);
+      st->format_ns_ += ns_between(t1, t2);
+      st->write_ns_ += ns_between(t2, t3);
+    }
   }
 
   void close() {
@@ -1728,7 +1992,9 @@ void range_step(n::timetable const& tt,
                 n::routing::query const& q,
                 range_raptor_t& ra,
                 reuse_ctx const& c,
-                n::routing::raptor_state& out) {
+                n::routing::raptor_state& out,
+                std::uint64_t* const execute_ns = nullptr) {
+  auto const t_exec = clock_t_::now();
   namespace r = n::routing;
   constexpr auto kInvalid = n::kInvalidDelta<n::direction::kForward>;
   auto const start_time = std::get<n::unixtime_t>(q.start_time_);
@@ -1744,6 +2010,9 @@ void range_step(n::timetable const& tt,
   auto worst = std::array<n::unixtime_t, r::kMaxTransfers + 2U>{};
   worst.fill(worst_time_at_dest);
   ra.execute(start_time, q.max_transfers_, worst, results);
+  if (execute_ns != nullptr) {
+    *execute_ns += ns_between(t_exec, clock_t_::now());
+  }
 
   // finished copy for this departure (finish_one_to_all on rows
   // 0..max_transfers+1)
@@ -1933,6 +2202,7 @@ int cmd_route(args const& a) {
   // --r5r-no-ttm: accessibility.csv only (full-origin runs where ttm.bin, n
   // origins x n destinations x n percentiles u16, would not fit)
   auto const r5r_no_ttm = a.has("r5r-no-ttm");
+  auto opportunities_ms = 0.0;
   if (r5r_no_ttm && (!emit_r5r || !a.has("opportunities"))) {
     throw std::runtime_error(
         "--r5r-no-ttm requires --r5r-out and --opportunities");
@@ -1944,7 +2214,9 @@ int cmd_route(args const& a) {
       cutoffs_min =
           parse_strictly_increasing(a.str("cutoffs"), 1, 240, "cutoffs");
       decay_spec = a.str("decay", "step");
+      auto const t_opp = clock_t_::now();
       opportunities = read_opportunities(a, n_dests);
+      opportunities_ms = ms_since(t_opp);
     }
   }
   if (emit_r5r) {
@@ -2016,6 +2288,15 @@ int cmd_route(args const& a) {
   auto reuse_init_ns = std::atomic_uint64_t{0U};
   auto reuse_scan_ns = std::atomic_uint64_t{0U};
   auto reuse_finish_ns = std::atomic_uint64_t{0U};
+  // Stage times (thread sums): buffer reset per origin, direct walk rows,
+  // Range-RAPTOR execute (the rest of the kernel time is the finished copy
+  // per departure), and the r5r stages (percentiles and accessibility, row
+  // formatting, writing).
+  auto const route_stage_names =
+      std::vector<std::string>{"reset",      "direct",     "raptor_execute",
+                               "r5r_reduce", "r5r_format", "r5r_write"};
+  auto route_stages = stage_ns{route_stage_names};
+  auto route_stages_mutex = std::mutex{};
   auto const t_route = clock_t_::now();
 
   auto r5r = std::optional<r5r_output>{};
@@ -2037,8 +2318,12 @@ int cmd_route(args const& a) {
     auto tt_buf = std::vector<tt_t>(block);
     auto tr_buf = std::vector<std::uint8_t>(with_transfers ? block : 0U);
     auto via_buf = std::vector<std::uint32_t>(with_via ? block : 0U);
+    auto local = stage_ns{route_stage_names};
+    auto r5r_times = r5r_output::times{};
+    auto execute_ns = std::uint64_t{0U};
     for (auto oi = next++; oi < origin_list.size(); oi = next++) {
       auto const o = origin_list[oi];
+      auto const t_reset = clock_t_::now();
       std::fill(begin(tt_buf), end(tt_buf), kUnreachableT);
       std::fill(begin(tr_buf), end(tr_buf), kUnreachable);
       std::fill(begin(via_buf), end(via_buf), kNoStop);
@@ -2049,6 +2334,7 @@ int cmd_route(args const& a) {
             n::duration_t{static_cast<n::duration_t::rep>(access.minutes_[j])},
             0U);
       }
+      local.ns_[0] += ns_between(t_reset, clock_t_::now());
       // --range: departures latest first through one raptor per origin
       auto ra = std::optional<range_raptor_t>{};
       for (auto ii = 0U; ii != dep_count; ++ii) {
@@ -2062,6 +2348,7 @@ int cmd_route(args const& a) {
             with_via ? via_buf.data() + static_cast<std::size_t>(di) * n_dests
                      : nullptr;
         // Departure-independent direct walk (destinations only).
+        auto const t_direct = clock_t_::now();
         if (!target_stops) {
           for (auto j = direct.begin_[o]; j != direct.begin_[o + 1U]; ++j) {
             auto const d = direct.value_[j];
@@ -2073,6 +2360,7 @@ int cmd_route(args const& a) {
             }
           }
         }
+        local.ns_[1] += ns_between(t_direct, clock_t_::now());
         if (starts.empty()) {
           continue;
         }
@@ -2097,7 +2385,7 @@ int cmd_route(args const& a) {
           if (!ra.has_value()) {
             make_range_raptor(tt, q, window_base, rctx, ra);
           }
-          range_step(tt, q, *ra, rctx, range_out);
+          range_step(tt, q, *ra, rctx, range_out, &execute_ns);
         }
         auto const& state =
             range ? range_out
@@ -2186,7 +2474,7 @@ int cmd_route(args const& a) {
       }
       auto const tw = clock_t_::now();
       if (emit_r5r) {
-        r5r->origin(o, tt_buf.data(), kUnreachableT);
+        r5r->origin(o, tt_buf.data(), kUnreachableT, &r5r_times);
       }
       if (!discard && write_stream) {
         auto const lock = std::lock_guard{write_mutex};
@@ -2210,6 +2498,12 @@ int cmd_route(args const& a) {
     reuse_init_ns += rctx.init_ns_;
     reuse_scan_ns += rctx.scan_ns_;
     reuse_finish_ns += rctx.finish_ns_;
+    local.ns_[2] += execute_ns;
+    local.ns_[3] += r5r_times.reduce_ns_;
+    local.ns_[4] += r5r_times.format_ns_;
+    local.ns_[5] += r5r_times.write_ns_;
+    auto const lock = std::lock_guard{route_stages_mutex};
+    route_stages.add(local);
   };
   auto worker = [&]() {
     if (tt16) {
@@ -2236,9 +2530,11 @@ int cmd_route(args const& a) {
       throw std::runtime_error("write failed");
     }
   }
+  auto const t_close = clock_t_::now();
   if (emit_r5r) {
     r5r->close();
   }
+  auto const r5r_close_ms = ms_since(t_close);
   auto const route_ms = ms_since(t_route);
   auto const json = fmt::format(
       "{{\"tool\":\"motis-accessibility\",\"format_version\":{},"
@@ -2254,7 +2550,8 @@ int cmd_route(args const& a) {
       "\"pin_threads\":{},\"allowed_cpus\":\"{}\",\"range\":{},"
       "\"r5r_no_ttm\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
-      "finish_thread_ms\":{:.3f}}}",
+      "finish_thread_ms\":{:.3f},\"r5r_close_ms\":{:.3f},"
+      "\"opportunities_ms\":{:.3f},{}}}",
       kFormatVersion, target_stops ? "stops" : "dests", egress_rounds,
       origin_from, origin_to, n_dests, dep_count, n_threads, discard,
       max_travel, static_cast<int>(max_transfers), n_queries.load(), l.load_ms_,
@@ -2262,7 +2559,8 @@ int cmd_route(args const& a) {
       write_ns.load() / 1e6, peak_rss_kb(), tt.n_locations(), reuse_state,
       kHasReusableOneToAll<n::timetable>, pin_threads, fmt::join(cpus, " "),
       range, r5r_no_ttm, reuse_init_ns.load() / 1e6, reuse_scan_ns.load() / 1e6,
-      reuse_finish_ns.load() / 1e6);
+      reuse_finish_ns.load() / 1e6, r5r_close_ms, opportunities_ms,
+      route_stages.json());
   if (!timing_path.empty()) {
     auto tj = std::ofstream{timing_path};
     tj << json << '\n';

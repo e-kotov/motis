@@ -51,12 +51,22 @@ Runs stock `motis::ep::routing::get_offsets` (WALK, FOOT, OSM) and writes
   stops.
 - `--dir forward` gives access; `--dir backward` gives egress, the direction used by
   the one-to-many endpoint.
+- `--stage-timers` (with `--points`) runs the WALK branch of `get_offsets` written
+  out step by step and reports per-step thread times: `stop_lookup` (stops with
+  traffic within the walking radius), `point_match` (snapping the query point onto
+  the street network), `stop_match` (reverse platform way matches of those stops),
+  `walk_search` (one-to-many walking search) and `collect`. The output must be
+  byte-identical to the default path. `--timing-json F` writes the load, compute
+  and output times (and the step times) as JSON.
 
 ### `direct`
 
 Runs stock `one_to_many_direct` (WALK) to every destination within `--radius-m`
 straight-line distance. Output: `point,stop,minutes`, where `stop` holds the
-destination index.
+destination index. `--stage-timers` writes the same search out as `osr::route`
+does it and reports `candidates` (radius filter), `point_match`, `dest_match`
+(snapping every candidate destination), `walk_search` and `collect`;
+`--timing-json F` as for `connectors`.
 
 ### `export-tt`
 
@@ -158,7 +168,16 @@ Bounds and modes:
 - `--pin-threads` pins worker *i* to the *i*-th CPU the process may use (its
   cpuset). The timing JSON records the allowed CPUs.
 - The timing JSON records the effective `max_transfers`, `max_travel_minutes`,
-  `egress_rounds`, `discard` and the stage times.
+  `egress_rounds`, `discard` and the stage times. Thread-time sums:
+  `kernel_thread_ms` (transit search; with `--range`, `raptor_execute_thread_ms`
+  is the RAPTOR itself and the rest the finished copy per departure),
+  `reduce_thread_ms` (egress propagation from stops to destinations),
+  `direct_thread_ms` (direct-walk rows), `reset_thread_ms` (clearing the
+  per-origin buffers), `write_thread_ms` (r5r outputs and stream records;
+  the r5r part is split into `r5r_reduce_thread_ms` for percentiles and
+  accessibility, `r5r_format_thread_ms` and `r5r_write_thread_ms`, which
+  includes waiting for the output lock). `route_wall_ms` is the wall time of the
+  routing phase; `load_ms`, `connectors_ms` and `opportunities_ms` are before it.
 
 Nigiri `one_to_all` keeps a round's arrival at a stop only if it is strictly earlier
 than all earlier rounds. With stock egress (k ≥ 1 only), a stop reachable on foot
