@@ -3832,6 +3832,126 @@ paths:
                     items:
                       $ref: '#/components/schemas/Transfer'
 
+  /api/experimental/destination-sets:
+    get:
+      tags:
+        - routing
+      summary: |
+        Lists the prepared destination sets held in server memory and the store limits.
+      operationId: destinationSets
+      responses:
+        "200":
+          description: stored sets, least recently used first
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DestinationSetList"
+    post:
+      tags:
+        - routing
+      summary: |
+        Prepares an ordered destination set for accessibility requests.
+        Computes the egress walks of every destination once (stock walking
+        offsets, WALK, backward) and keeps them in memory, keyed by a
+        deterministic id: the same destinations, order, effective walking
+        settings and weights always give the same id. Sets are evicted least
+        recently used first when the store limits are reached, and forgotten
+        on restart; re-preparing yields the same id.
+      operationId: destinationSetsPost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DestinationSetParams"
+      responses:
+        "200":
+          description: the prepared (or already stored) set
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DestinationSet"
+        "400":
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: a size limit was exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: too many concurrent accessibility requests; retry later
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/experimental/accessibility:
+    post:
+      tags:
+        - routing
+      summary: |
+        Many-origin accessibility against a prepared destination set.
+        One fixed-departure transit search (Nigiri one-to-all) per origin and
+        departure minute; per destination the fastest of the direct walk and
+        transit (arrival at a stop plus its egress walk), with the total capped
+        at `maxTravelTime` (inclusive). Ties: the direct walk wins; between
+        transit candidates fewer transfers win. Products: a travel time matrix,
+        r5r-style travel time percentiles over the departures, cumulative or
+        decayed accessibility, or one itinerary per reachable pair.
+        `format=binary` returns `application/octet-stream`: the matrix as an
+        unchanged VRTTMATX version-1 stream and the percentiles as a VRR5TTM1
+        file (see tools/accessibility/README.md); `format=csv` returns journeys
+        as `text/csv` lines of the offline tool.
+      operationId: accessibilityPost
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AccessibilityParams"
+      responses:
+        "200":
+          description: the requested product (JSON form)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessibilityResponse"
+        "400":
+          description: Bad Request
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "404":
+          description: unknown destination set (prepare it again)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: a size limit was exceeded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "429":
+          description: too many concurrent accessibility requests; retry later
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "500":
+          description: Internal Server Error
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
 components:
   schemas:
     Mode:
@@ -6428,3 +6548,239 @@ components:
         gbfs:
           type: boolean
           description: GBFS feeds.
+
+    AccessibilityOpportunities:
+      description: one opportunity column, one value per destination
+      type: object
+      required:
+        - name
+        - values
+      properties:
+        name:
+          type: string
+        values:
+          description: finite, non-negative; same length and order as the destinations
+          type: array
+          items:
+            type: number
+
+    DestinationSetParams:
+      type: object
+      required:
+        - lat
+        - lon
+      properties:
+        lat:
+          description: destination latitudes; the order defines the destination index
+          type: array
+          items:
+            type: number
+        lon:
+          description: destination longitudes, same length as `lat`
+          type: array
+          items:
+            type: number
+        pedestrianSpeed:
+          description: walking speed in m/s for every walk of requests on this set
+          type: number
+          default: 1.2
+        maxMatchingDistance:
+          description: |
+            maximum distance in meters to match a coordinate to the street network.
+            Limited by server config variable `max_max_matching_distance`.
+          type: number
+          default: 25
+        maxPostTransitTime:
+          description: |
+            maximum egress walk in seconds.
+            Limited by server config variable `street_routing_max_prepost_transit_seconds`.
+          type: integer
+          default: 900
+        opportunities:
+          description: optional weights per destination for accessibility
+          type: array
+          items:
+            $ref: "#/components/schemas/AccessibilityOpportunities"
+
+    DestinationSet:
+      type: object
+      required:
+        - id
+        - n
+      properties:
+        id:
+          description: deterministic id (16 hex digits)
+          type: string
+        n:
+          description: number of destinations
+          type: integer
+        pedestrianSpeed:
+          type: number
+        maxMatchingDistance:
+          description: effective (clamped) value
+          type: number
+        maxPostTransitTime:
+          description: effective (clamped) value in seconds
+          type: integer
+        egressStops:
+          description: timetable locations with at least one egress walk
+          type: integer
+        egressConnectors:
+          description: egress walks (location, destination)
+          type: integer
+        destinationsWithoutEgress:
+          type: integer
+        opportunities:
+          description: names of the stored opportunity columns
+          type: array
+          items:
+            type: string
+        bytes:
+          description: memory held by the set
+          type: integer
+        prepareMs:
+          type: number
+        reused:
+          description: true if an identical set was already stored
+          type: boolean
+
+    DestinationSetList:
+      type: object
+      required:
+        - sets
+      properties:
+        sets:
+          type: array
+          items:
+            $ref: "#/components/schemas/DestinationSet"
+        maxSets:
+          type: integer
+        maxStoredDestinations:
+          type: integer
+        storedDestinations:
+          type: integer
+
+    AccessibilityParams:
+      type: object
+      required:
+        - destinationSet
+        - lat
+        - lon
+        - time
+      properties:
+        destinationSet:
+          description: id returned by POST /api/experimental/destination-sets
+          type: string
+        lat:
+          description: origin latitudes; the order defines the origin index (0-based)
+          type: array
+          items:
+            type: number
+        lon:
+          description: origin longitudes, same length as `lat`
+          type: array
+          items:
+            type: number
+        time:
+          description: first departure
+          type: string
+          format: date-time
+        departures:
+          description: number of departure minutes (limit `accessibility_max_departures`)
+          type: integer
+          default: 1
+        departureStep:
+          description: minutes between departures
+          type: integer
+          default: 1
+        range:
+          description: |
+            run the window as Range-RAPTOR (one search per origin, latest departure first);
+            all departures must share one Nigiri day base
+          type: boolean
+          default: false
+        maxTravelTime:
+          description: |
+            inclusive travel time cap in minutes, at most 1440 and
+            the server config variable `onetoall_max_travel_minutes`
+          type: integer
+          default: 60
+        maxTransfers:
+          description: 0..14
+          type: integer
+          default: 14
+        maxPreTransitTime:
+          description: |
+            maximum access walk in seconds.
+            Limited by server config variable `street_routing_max_prepost_transit_seconds`.
+          type: integer
+          default: 900
+        maxDirectTime:
+          description: |
+            maximum direct walk in seconds (0: no direct walk). Defaults to `maxPreTransitTime`.
+            Limited by server config variable `street_routing_max_direct_seconds`.
+          type: integer
+        egressRounds:
+          description: |
+            `transit` (default, as the one-to-many endpoint): egress only after a vehicle;
+            `all`: also origin -> stop -> destination on foot (transfer code 253)
+          type: string
+          default: transit
+        product:
+          description: "`matrix` (default), `percentiles`, `accessibility` or `journeys`"
+          type: string
+          default: matrix
+        format:
+          description: "`json` (default), `binary` (matrix, percentiles) or `csv` (journeys)"
+          type: string
+          default: json
+        withTransfers:
+          description: matrix only; transfer codes (0..14, 253 walk via stop, 254 direct walk)
+          type: boolean
+          default: false
+        withEgressStop:
+          description: matrix only; the timetable location of the egress walk
+          type: boolean
+          default: false
+        percentiles:
+          description: integers 1..100, strictly increasing (default 50)
+          type: array
+          items:
+            type: integer
+        cutoffs:
+          description: minutes 1..240, strictly increasing; required for `accessibility`
+          type: array
+          items:
+            type: integer
+        decay:
+          description: "`step` (default), `linear:W`, `exponential`, `fixed-exponential:K` or `logistic:SD`"
+          type: string
+          default: step
+        opportunities:
+          description: weights per destination; replace the set's weights for this request
+          type: array
+          items:
+            $ref: "#/components/schemas/AccessibilityOpportunities"
+
+    AccessibilityResponse:
+      description: |
+        Common fields: `destinationSet`, `product`, `departures` (unix minutes),
+        `maxTravelTime`. Product fields:
+        - matrix: `rows` [{origin, departure, travelTime[], transfers[]?, egressStop[]?}],
+          one per origin and departure; unreachable cells are null.
+        - percentiles: `percentiles`, `rows` [{origin, travelTime[destination][percentile]}].
+        - accessibility: `rows` [{origin, opportunity, percentile, cutoff, accessibility}].
+        - journeys: `journeys` [{origin, destination, departure, travelTime, transfers, legs[]}]
+          and `stats`.
+      type: object
+      properties:
+        destinationSet:
+          type: string
+        product:
+          type: string
+        departures:
+          type: array
+          items:
+            type: integer
+        maxTravelTime:
+          type: integer

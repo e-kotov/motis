@@ -285,6 +285,24 @@ struct config {
   bool osr_footpath_{false};
   bool geocoding_{false};
   bool reverse_geocoding_{false};
+
+  // Limits of the accessibility endpoints (/api/experimental/destination-sets,
+  // /api/experimental/accessibility). Absent: the defaults below.
+  struct accessibility {
+    bool operator==(accessibility const&) const = default;
+    unsigned max_origins_{1000U};  // per request
+    unsigned max_destinations_{200000U};  // per destination set
+    unsigned max_matrix_cells_{20000000U};  // origins x dests x departures
+    unsigned max_journeys_{200000U};  // origin-destination pairs per request
+    unsigned max_departures_{240U};
+    unsigned max_destination_sets_{16U};  // stored sets (LRU)
+    unsigned max_stored_destinations_{2000000U};  // over all stored sets
+    unsigned max_concurrent_{0U};  // 0: n_threads - 1, at least 1
+  };
+  accessibility get_accessibility() const {
+    return accessibility_.value_or(accessibility{});
+  }
+  std::optional<accessibility> accessibility_{};
 };
 
 }  // namespace motis

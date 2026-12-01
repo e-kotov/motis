@@ -9,6 +9,7 @@
 
 #include "utl/set_thread_name.h"
 
+#include "motis/endpoints/accessibility.h"
 #include "motis/endpoints/adr/geocode.h"
 #include "motis/endpoints/adr/reverse_geocode.h"
 #include "motis/endpoints/elevators.h"
@@ -146,6 +147,27 @@ struct motis_instance {
     POST<ep::one_to_many_post>("/api/v1/one-to-many", d);
     POST<ep::refresh_itinerary_post>("/api/v6/refresh-itinerary", d);
     POST<ep::routing_post>("/api/v6/plan", d);
+
+    // Accessibility (experimental): needs the timetable and street routing.
+    // Registered by prefix like every route, so the two paths are chosen not
+    // to be prefixes of each other.
+    if (auto r = utl::init_from<ep::routing>(d);
+        r.has_value() && r->is_osr_loaded() && d.tags_.get() != nullptr) {
+      auto const a =
+          std::make_shared<ep::accessibility_ep>(c, *r, d.tags_.get());
+      qr_.route("POST", "/api/experimental/destination-sets",
+                [a](net::route_request const& req, bool) {
+                  return a->prepare(req);
+                });
+      qr_.route("GET", "/api/experimental/destination-sets",
+                [a](net::route_request const& req, bool) {
+                  return a->list(req);
+                });
+      qr_.route("POST", "/api/experimental/accessibility",
+                [a](net::route_request const& req, bool) {
+                  return a->compute(req);
+                });
+    }
 
     if (!c.requires_rt_timetable_updates()) {
       // Elevator updates are not compatible with RT-updates.

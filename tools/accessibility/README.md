@@ -21,6 +21,7 @@ motis-accessibility connectors --data DIR (--points cells.csv | --stop-points st
 motis-accessibility direct     --data DIR --origins cells.csv --dests cells.csv --max-seconds S --radius-m R \
                                [--pedestrian-speed M/S] [--threads T] --out D.csv
 motis-accessibility stream-decode --in sparse.bin --out dense.bin
+motis-accessibility journeys-decode --in J.bin --out J.csv
 motis-accessibility export-tt  --data DIR --from-unix-minutes A --to-unix-minutes B [--format csv|bin] --out DIR
 motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A.csv [--egress E.csv] [--direct D.csv] \
                                --dep-start-unix-minutes T0 [--dep-count C] [--dep-step-minutes S] --max-travel-minutes CAP \
@@ -28,7 +29,7 @@ motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A
                                [--origin-from I --origin-to J | --origin-list I,J,..] [--with-transfers] [--with-egress-stop] \
                                [--threads T] [--pin-threads] [--reuse-state] [--range] [--discard] [--out stream.bin] [--timing-json t.json] \
                                [--egress-stats] [--row-digest] [--stream-encoding dense|sparse] \
-                               [--journeys] [--journeys-out J.csv [--journeys-every N]] \
+                               [--journeys] [--journeys-out J [--journeys-every N] [--journeys-format csv|binary]] \
                                [--r5r-out DIR [--percentiles P,..] [--opportunities cells.csv --opportunity-columns C,.. \
                                 --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD]]]
 ```
@@ -191,6 +192,14 @@ Bounds and modes:
   `F<from>><to>+<min>` footpath, `E<stop>+<min>` egress walk, or a single
   `D+<min>` for a direct walk. Lines of one origin are contiguous, origins are
   in completion order.
+- `--journeys-format binary` (with `--journeys-out`; the default is `csv`)
+  writes the same rows as a binary file, about half the size of the CSV and
+  quicker to write (see "Journey file format"). `motis-accessibility
+  journeys-decode --in J.bin --out J.csv` turns it into the CSV of the same
+  rows in the same order; with `--threads 1` that is the file
+  `--journeys-format csv` writes. `--journeys-format` without `--journeys-out`
+  or with another value exits 2. The timing JSON's `journeys` object names
+  the `format`.
 - The output files of one `route` run (`--out`, `--journeys-out`,
   `--timing-json`, and `ttm.bin` and `accessibility.csv` under `--r5r-out`) must
   be different files: names that resolve to one path (symbolic links followed)
@@ -282,6 +291,15 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
   that rejected inputs (including headers declaring huge records) leave no output
   and that an existing `OUT.partial` stays untouched, that `r5r-reduce` rejects version 2 and, with
   `--data`, that `route` rejects connector minutes above 1440.
+- **`journeys_test.py TMP motis-accessibility [--reference OTHER] [-- ROUTE_ARGS]`**
+  checks `journeys-decode` and the standard-library reader `journeys_bin.py`
+  (written from the format below) on files from that script's own encoder:
+  random rows with every leg type, a file without rows, every cut of a valid
+  file and malformed files (all rejected with exit 2 and no output). With the
+  arguments of a `route --journeys` run it compares CSV and binary output of
+  full, sparse and empty origin selections (also the matrix stream, the journey
+  digest and, with `--reference`, the CSV of another build), cuts real files at
+  row boundaries, and checks option errors and a failed write.
 - **Reference check:** `r5r_reference.py --stream S.bin --r5r-dir DIR ...` recomputes
   both files from a raw `--out` stream of the same run, using only the standard library.
 
@@ -342,6 +360,48 @@ buffers only once the file holds the bytes a record needs. The other readers
 (`r5r-reduce`, `r5r_reference.py`, `vr-access`) accept version 1 only and reject
 version 2 with an error. `stream_encoding` and `bitmap_records` are in the timing
 JSON.
+
+## Journey file format (`VRJOURNY`, version 1, `--journeys-format binary`)
+
+The file holds the rows of the `--journeys-out` CSV: every field of a row is an
+integer, written in the CSV's order after a one-byte tag that stands for the
+text around it. `journeys-decode` (and `journeys_bin.py decode`) prints each
+integer as a signed decimal and the tag's text, which gives the CSV bytes.
+
+- Header, 16 bytes: `char[8]` magic `VRJOURNY`, `u32` version 1, `u32` reserved
+  0 (little-endian).
+- Records: an ASCII tag, then the tag's integer fields, each a **zigzag LEB128
+  varint**: a signed 64-bit value v becomes u = (v << 1) ^ (v >> 63), written
+  seven bits per byte, least significant first, with bit 7 set on every byte
+  but the last. An encoding is at most 10 bytes, its 10th byte at most 1, and
+  it is never overlong (a multi-byte encoding does not end in a 0 byte), so a
+  value has exactly one encoding.
+
+| tag | fields | CSV |
+|---|---|---|
+| `D` | origin, dest, dep_unix_minutes, minutes, transfers, walk minutes | `o,d,dep,min,tr,D+walk` and a newline: a whole direct-walk row |
+| `T` | origin, dest, dep_unix_minutes, minutes, transfers | `o,d,dep,min,tr,` (starts a transit row) |
+| `A` | stop, location, minutes | `A<stop>><location>+<min>;` |
+| `R` | transport, first day, route, board stop index, alight stop index | `R<t>/<day>/<route>/<board>/<alight>;` |
+| `X` | location, minutes | `X<location>+<min>;` |
+| `F` | from, to, minutes | `F<from>><to>+<min>;` |
+| `?` | none | `?;` (a leg of unknown kind) |
+| `E` | stop, minutes | `E<stop>+<min>` and a newline (ends a transit row) |
+| `Z` | `u64` rows, `u64` payload bytes, both **fixed-width** little-endian | end record |
+
+A file is the header, rows (`D`, or `T` followed by legs `A R X F ?` and an
+`E`), and one `Z` record, which must be the last 17 bytes: its rows are the
+number of `D` and `T` records and its payload bytes the number of bytes between
+the header and `Z`. The writer adds `Z` after all rows are written, so a run
+that stopped early, or a file cut anywhere, also between two rows, has no valid
+end record. The decoders reject such a file, a zero-byte file, bytes after
+`Z`, an unknown tag, a leg or `E` outside a row, `D`, `T` or `Z` inside a row,
+another magic, version or reserved value and a varint that breaks the rules
+above, with exit 2. `journeys-decode` writes a new, uniquely named
+`OUT.partial-XXXXXX` (created exclusively) and renames it to `OUT` only after
+the whole input decoded; it refuses an `--out` that is the input file. A file
+without rows (header and `Z` with two zeros) decodes to the header line. There
+is no checksum: a changed byte that still decodes is not detected.
 
 ## `vr-access`
 
