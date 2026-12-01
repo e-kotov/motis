@@ -2522,6 +2522,9 @@ struct journey_ctx {
   bool native_{false};
   std::vector<std::uint32_t> base_stamp_;  // origin stamp of the base_* entry
   std::uint32_t stamp_{};
+  // Labels already read in this origin, per (round, location): (stamp << 32)
+  // | label id (kNone if a link failed). Chains of egress stops share them.
+  std::vector<std::uint64_t> ride_memo_, walk_memo_;
   n::routing::raptor_state const* nstate_{};  // the worker's reused state
   // Copies of the query values the chains need: the chains are read in
   // `pairs`, after the per-departure query is gone.
@@ -2544,6 +2547,10 @@ struct journey_ctx {
       base_label_.resize(n_loc);
       base_round_.resize(n_loc);
       base_stamp_.assign(n_loc, 0U);
+      ride_memo_.assign(std::size_t{n::routing::kMaxTransfers + 2U} * n_loc,
+                        0U);
+      walk_memo_.assign(std::size_t{n::routing::kMaxTransfers + 2U} * n_loc,
+                        0U);
     }
     ++stamp_;
     native_ = true;
@@ -2567,11 +2574,42 @@ struct journey_ctx {
     return jlabel::kNone;
   }
 
-  // Round r >= 1 ride arrival at x (tmp_ set in round r).
+  template <typename TT, typename Fn>
+  std::uint32_t memo(std::vector<std::uint64_t>& m,
+                     TT const& tt,
+                     std::uint32_t const x,
+                     unsigned const r,
+                     Fn&& read) {
+    auto& e = m[static_cast<std::size_t>(r) * tt.n_locations() + x];
+    if (static_cast<std::uint32_t>(e >> 32U) == stamp_) {
+      return static_cast<std::uint32_t>(e);
+    }
+    auto const id = read();
+    e = (std::uint64_t{stamp_} << 32U) | id;
+    return id;
+  }
+
   template <typename TT>
   std::uint32_t native_ride(TT const& tt,
                             std::uint32_t const x,
                             unsigned const r) {
+    return memo(ride_memo_, tt, x, r,
+                [&]() { return native_ride_read(tt, x, r); });
+  }
+
+  template <typename TT>
+  std::uint32_t native_walk(TT const& tt,
+                            std::uint32_t const x,
+                            unsigned const r) {
+    return memo(walk_memo_, tt, x, r,
+                [&]() { return native_walk_read(tt, x, r); });
+  }
+
+  // Round r >= 1 ride arrival at x (tmp_ set in round r).
+  template <typename TT>
+  std::uint32_t native_ride_read(TT const& tt,
+                                 std::uint32_t const x,
+                                 unsigned const r) {
     if (r == 0U) {
       return chain_fail();
     }
@@ -2630,9 +2668,9 @@ struct journey_ctx {
   // Round r arrival on foot at x (round_times_): a start (r = 0) or a ride
   // arrival of round r plus a transfer or footpath.
   template <typename TT>
-  std::uint32_t native_walk(TT const& tt,
-                            std::uint32_t const x,
-                            unsigned const r) {
+  std::uint32_t native_walk_read(TT const& tt,
+                                 std::uint32_t const x,
+                                 unsigned const r) {
     namespace rr = n::routing;
     auto const n_loc = static_cast<std::size_t>(tt.n_locations());
     auto const v = nstate_->round_times_storage_[r * n_loc + x];
