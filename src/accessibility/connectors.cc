@@ -85,6 +85,13 @@ void csr::sort_by_minutes() {
   }
 }
 
+deadline_exceeded::deadline_exceeded(std::size_t const done,
+                                     std::size_t const total)
+    : std::runtime_error{fmt::format(
+          "deadline passed after {} of {} points", done, total)},
+      done_{done},
+      total_{total} {}
+
 std::vector<std::vector<point_connector>> compute_connectors(
     ep::routing const& r,
     std::span<place_t const> points,
@@ -92,13 +99,24 @@ std::vector<std::vector<point_connector>> compute_connectors(
     std::chrono::seconds const max,
     double const max_matching_distance,
     osr_parameters const& params,
-    unsigned const n_threads) {
+    unsigned const n_threads,
+    std::chrono::steady_clock::time_point const deadline) {
   auto results = std::vector<std::vector<n::routing::offset>>(points.size());
   auto next = std::atomic_size_t{0U};
+  auto done = std::atomic_size_t{0U};
+  auto late = std::atomic_bool{false};
+  auto const check = deadline != std::chrono::steady_clock::time_point::max();
   auto worker = [&]() {
     auto gbfs_rd = gbfs::gbfs_routing_data{r.w_, r.l_, std::atomic_load(&r.gbfs_)};
     auto stats = std::map<std::string, std::uint64_t>{};
     for (auto i = next++; i < points.size(); i = next++) {
+      if (check && std::chrono::steady_clock::now() >= deadline) {
+        late = true;
+        break;
+      }
+      if (check) {
+        ++done;
+      }
       results[i] = r.get_offsets(
           nullptr, points[i], dir, {api::ModeEnum::WALK}, rental_options{},
           params, api::PedestrianProfileEnum::FOOT,
@@ -116,6 +134,9 @@ std::vector<std::vector<point_connector>> compute_connectors(
     for (auto& th : threads) {
       th.join();
     }
+  }
+  if (late) {
+    throw deadline_exceeded{done.load(), points.size()};
   }
   auto out = std::vector<std::vector<point_connector>>(points.size());
   for (auto i = 0U; i != points.size(); ++i) {

@@ -247,12 +247,8 @@ void set_json(std::string& out, acc::destination_set const& s) {
                  s.bytes(), s.prepare_ms_);
 }
 
-// Walking connectors of many points with the request deadline checked
-// between chunks of kDeadlineChunk points: a request stops at most one chunk
-// of walking searches after its deadline. Same result as one
-// compute_connectors call (each point is computed on its own).
-constexpr auto kDeadlineChunk = std::size_t{64U};
-
+// Walking connectors of many points; past the request deadline no further
+// walking search starts and the request ends with 422.
 std::vector<std::vector<acc::point_connector>> connectors_before(
     routing const& r,
     std::span<place_t const> points,
@@ -263,21 +259,16 @@ std::vector<std::vector<acc::point_connector>> connectors_before(
     acc::clock_t_::time_point const deadline,
     unsigned const max_request_seconds,
     std::string_view const what) {
-  auto out = std::vector<std::vector<acc::point_connector>>{};
-  out.reserve(points.size());
-  for (auto i = std::size_t{0U}; i < points.size(); i += kDeadlineChunk) {
-    utl::verify<net::too_many_exception>(
-        acc::clock_t_::now() < deadline,
+  try {
+    return acc::compute_connectors(r, points, dir, max, max_matching_distance,
+                                   params, 1U, deadline);
+  } catch (acc::deadline_exceeded const& e) {
+    throw net::too_many_exception{fmt::format(
         "the request ran longer than {} s while computing {} ({} of {} "
         "points done); send fewer points per request "
         "(accessibility.max_request_seconds in config.yml)",
-        max_request_seconds, what, i, points.size());
-    auto part = acc::compute_connectors(
-        r, points.subspan(i, std::min(kDeadlineChunk, points.size() - i)), dir,
-        max, max_matching_distance, params, 1U);
-    std::move(begin(part), end(part), std::back_inserter(out));
+        max_request_seconds, what, e.done_, e.total_)};
   }
-  return out;
 }
 
 // At most `max` accessibility requests at a time.

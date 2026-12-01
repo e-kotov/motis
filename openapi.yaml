@@ -3881,8 +3881,8 @@ paths:
           description: |
             a size limit was exceeded, or the request ran longer than the server
             config variable `accessibility.max_request_seconds` (checked before
-            each block of 64 walking searches and before each origin's search;
-            a stopped preparation stores nothing)
+            each walking search and before each origin's search; a stopped
+            preparation stores nothing)
           content:
             application/json:
               schema:
@@ -3952,8 +3952,8 @@ paths:
           description: |
             a size limit was exceeded, or the request ran longer than the server
             config variable `accessibility.max_request_seconds` (checked before
-            each block of 64 walking searches and before each origin's search;
-            a stopped preparation stores nothing)
+            each walking search and before each origin's search; a stopped
+            preparation stores nothing)
           content:
             application/json:
               schema:

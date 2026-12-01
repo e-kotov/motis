@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -69,7 +70,14 @@ struct point_connector {
 // direction (forward = access, backward = egress, as the stock one-to-many
 // endpoint), at most `max` long. Per point the entries are ordered by
 // location index and hold the fastest offset per location. Runs on `n_threads`
-// threads (the calling thread when 1).
+// threads (the calling thread when 1). Each thread checks `deadline` before
+// each point; if it has passed, no further point is started and
+// deadline_exceeded is thrown once the started points are done.
+struct deadline_exceeded : std::runtime_error {
+  deadline_exceeded(std::size_t done, std::size_t total);
+  std::size_t done_, total_;
+};
+
 std::vector<std::vector<point_connector>> compute_connectors(
     ep::routing const&,
     std::span<place_t const> points,
@@ -77,7 +85,9 @@ std::vector<std::vector<point_connector>> compute_connectors(
     std::chrono::seconds max,
     double max_matching_distance,
     osr_parameters const&,
-    unsigned n_threads);
+    unsigned n_threads,
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max());
 
 // Direct walks from `origin` to every destination within `radius_m`
 // straight-line distance: stock motis::ep::one_to_many_direct (WALK, FOOT),
