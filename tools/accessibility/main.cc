@@ -2186,14 +2186,12 @@ void put_varint(std::string& out, I const input) {
   auto const v = static_cast<std::int64_t>(input);
   auto u = (static_cast<std::uint64_t>(v) << 1U) ^
            static_cast<std::uint64_t>(v >> 63);
-  auto buf = std::array<char, 10>{};
-  auto n = 0U;
+  // Byte by byte: no memcpy call per value.
   while (u >= 0x80U) {
-    buf[n++] = static_cast<char>((u & 0x7FU) | 0x80U);
+    out.push_back(static_cast<char>((u & 0x7FU) | 0x80U));
     u >>= 7U;
   }
-  buf[n++] = static_cast<char>(u);
-  out.append(buf.data(), n);
+  out.push_back(static_cast<char>(u));
 }
 
 std::string journey_file_header() {

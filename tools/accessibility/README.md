@@ -299,7 +299,8 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
   arguments of a `route --journeys` run it compares CSV and binary output of
   full, sparse and empty origin selections (also the matrix stream, the journey
   digest and, with `--reference`, the CSV of another build), cuts real files at
-  row boundaries, and checks option errors and a failed write.
+  row boundaries, and checks option errors and a failed write; with
+  `--reference`, errors of the journey options must match the other build.
 - **Reference check:** `r5r_reference.py --stream S.bin --r5r-dir DIR ...` recomputes
   both files from a raw `--out` stream of the same run, using only the standard library.
 
