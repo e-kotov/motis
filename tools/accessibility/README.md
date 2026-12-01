@@ -178,9 +178,10 @@ Bounds and modes:
   order-independent `digest`, the thread times `tree_thread_ms`,
   `pairs_thread_ms` and `emit_thread_ms`, and `invalid`. `invalid` counts
   boardings without a labelled round time, egress stops whose rebuilt arrival
-  or round differs from the value the egress loop read, and itineraries whose
-  ride count differs from the record's transfer code. If it is not zero the
-  command exits with status 3.
+  or round differs from the value the egress loop read, itineraries whose
+  ride count differs from the record's transfer code, and locations whose
+  rebuilt best arrival by vehicle differs from the search's. If it is not zero
+  the command exits with status 3.
 - `--journeys-out J.csv` (implies `--journeys`) writes the itineraries of the
   origins whose index is a multiple of `--journeys-every` (default 1) as lines
   `origin,dest,dep_unix_minutes,minutes,transfers,legs`. `legs` are separated

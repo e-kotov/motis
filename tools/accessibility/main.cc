@@ -2126,7 +2126,8 @@ static_assert(sizeof(jlabel) == 24);
 struct journey_stats {
   std::uint64_t origins_{}, labels_{}, journeys_{}, direct_{}, legs_{},
       rides_{}, emitted_{};
-  std::uint64_t bad_walk_parent_{}, bad_base_{}, bad_pair_{}, bad_rides_{};
+  std::uint64_t bad_walk_parent_{}, bad_base_{}, bad_pair_{}, bad_rides_{},
+      bad_ride_arrival_{};
   std::uint64_t sum_{}, xor_{};
   std::uint64_t tree_ns_{}, pairs_ns_{}, emit_ns_{};
 
@@ -2139,6 +2140,7 @@ struct journey_stats {
     rides_ += o.rides_;
     emitted_ += o.emitted_;
     bad_walk_parent_ += o.bad_walk_parent_;
+    bad_ride_arrival_ += o.bad_ride_arrival_;
     bad_base_ += o.bad_base_;
     bad_pair_ += o.bad_pair_;
     bad_rides_ += o.bad_rides_;
@@ -2149,7 +2151,8 @@ struct journey_stats {
     emit_ns_ += o.emit_ns_;
   }
   std::uint64_t bad() const {
-    return bad_walk_parent_ + bad_base_ + bad_pair_ + bad_rides_;
+    return bad_walk_parent_ + bad_base_ + bad_pair_ + bad_rides_ +
+           bad_ride_arrival_;
   }
 };
 
@@ -2160,6 +2163,7 @@ struct journey_ctx {
   std::vector<n::delta_t> tmp_;  // best ride arrival per location so far
   std::vector<std::uint32_t> ride_label_;  // label of tmp_
   std::vector<std::uint8_t> ride_round_;  // round that set tmp_ (0: none)
+  std::vector<std::uint8_t> open_;  // tmp_ is not yet Nigiri's final arrival
   std::vector<std::uint32_t> walk_label_;  // label of the last round time
   std::vector<std::uint8_t> walk_round_;  // its round + 1 (0: none)
   std::vector<std::uint32_t> walked_, walked_next_;  // labelled last round
@@ -2239,6 +2243,7 @@ struct journey_ctx {
       tmp_.resize(n_loc);
       ride_label_.resize(n_loc);
       ride_round_.resize(n_loc);
+      open_.resize(n_loc);
       walk_label_.resize(n_loc);
       walk_round_.resize(n_loc);
       base_time_.resize(n_loc);
@@ -2255,6 +2260,12 @@ struct journey_ctx {
 
     // Round times without vias: one delta per location, one row per round.
     auto const* const rt = state.round_times_storage_.data();
+    // Nigiri's best arrival by vehicle per location over all rounds. A
+    // location whose tree arrival equals it cannot improve any more.
+    auto const* const final_tmp = state.tmp_storage_.data();
+    for (auto l = 0U; l != n_loc; ++l) {
+      open_[l] = final_tmp[l] != kInvalid ? 1U : 0U;
+    }
     auto const start_time = std::get<n::unixtime_t>(q.start_time_);
     auto const base_day = tt.internal_interval_days().from_ +
                           static_cast<int>(to_idx(base)) * date::days{1};
@@ -2344,15 +2355,24 @@ struct journey_ctx {
                             .count());
           };
 
-          for (auto i = 0U; i != n_stops; ++i) {
+          // The scan ends at the last stop that can still improve; boarding
+          // there or later has no effect.
+          auto n_scan = n_stops;
+          while (n_scan != 0U &&
+                 open_[to_idx(n::stop{seq[n_scan - 1U]}.location_idx())] ==
+                     0U) {
+            --n_scan;
+          }
+          for (auto i = 0U; i < n_scan; ++i) {
             auto const stp = n::stop{seq[i]};
             auto const l = to_idx(stp.location_idx());
             auto const rides_here = et.is_valid() && stp.out_allowed();
-            if (rides_here) {
+            if (rides_here && open_[l] != 0U) {
               auto const by =
                   time_at(et_first, et_offsets, i, n::event_type::kArr);
               if (by <= worst && by < tmp_[l]) {
                 tmp_[l] = by;
+                open_[l] = by != final_tmp[l] ? 1U : 0U;
                 auto const lab =
                     jlabel{.parent_ = et_parent,
                            .loc_ = l,
@@ -2377,7 +2397,7 @@ struct journey_ctx {
                 }
               }
             }
-            if (i == n_stops - 1U || !stp.in_allowed()) {
+            if (i == n_scan - 1U || !stp.in_allowed()) {
               continue;
             }
             auto const p = prev[l];
@@ -2474,6 +2494,10 @@ struct journey_ctx {
         }
       }
       std::swap(walked_, walked_next_);
+    }
+    // Every vehicle arrival of the Nigiri search has been rebuilt.
+    for (auto l = 0U; l != n_loc; ++l) {
+      st_.bad_ride_arrival_ += open_[l];
     }
     ++st_.origins_;
     st_.labels_ += labels_.size();
@@ -3450,14 +3474,16 @@ int cmd_route(args const& a) {
                 "\"rides\":{},\"emitted\":{},\"every\":{},"
                 "\"digest\":{{\"sum\":\"{:016x}\",\"xor\":\"{:016x}\"}},"
                 "\"invalid\":{},\"bad_walk_parent\":{},\"bad_egress_stop\":{},"
-                "\"bad_pair\":{},\"bad_rides\":{},\"tree_thread_ms\":{:.3f},"
+                "\"bad_pair\":{},\"bad_rides\":{},\"bad_ride_arrival\":{},"
+                "\"tree_thread_ms\":{:.3f},"
                 "\"pairs_thread_ms\":{:.3f},\"emit_thread_ms\":{:.3f}}}",
                 jstats.origins_, jstats.labels_, jstats.journeys_,
                 jstats.direct_, jstats.legs_, jstats.rides_, jstats.emitted_,
                 journeys_every, jstats.sum_, jstats.xor_, jstats.bad(),
                 jstats.bad_walk_parent_, jstats.bad_base_, jstats.bad_pair_,
-                jstats.bad_rides_, jstats.tree_ns_ / 1e6,
-                jstats.pairs_ns_ / 1e6, jstats.emit_ns_ / 1e6)
+                jstats.bad_rides_, jstats.bad_ride_arrival_,
+                jstats.tree_ns_ / 1e6, jstats.pairs_ns_ / 1e6,
+                jstats.emit_ns_ / 1e6)
           : std::string{});
   if (!timing_path.empty()) {
     auto tj = std::ofstream{};
