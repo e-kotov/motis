@@ -381,7 +381,7 @@ The deadline `max_request_seconds` counts from the start of a request and covers
 every phase. The walking phases (egress walks while preparing a set, access walks
 of the origins) check it before each point's walking search, the routing phase
 before each origin, so a request ends at most one walking search, or one origin's
-direct walks and transit search, after its deadline. A preparation stopped by the
+direct walks and transit searches over all its departures, after its deadline. A preparation stopped by the
 deadline stores nothing.
 
 Opportunity names must be non-empty, unique and free of commas, double quotes and
