@@ -549,6 +549,8 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   auto const& tt = *routing_.tt_;
   auto const lim = config_.get_accessibility();
   auto const limits = config_.get_limits();
+  auto const deadline =
+      acc::clock_t_::now() + std::chrono::seconds{lim.max_request_seconds_};
   auto const body = parse_body(req);
 
   // --- destination set
@@ -850,6 +852,12 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       first_row = false;
     };
     for (auto o = 0U; o != n_origins; ++o) {
+      utl::verify<net::too_many_exception>(
+          acc::clock_t_::now() < deadline,
+          "the request ran longer than {} s and stopped after {} of {} "
+          "origins; send fewer origins or departures per request "
+          "(accessibility.max_request_seconds in config.yml)",
+          lim.max_request_seconds_, o, n_origins);
       starts.clear();
       for (auto const& c : access[o]) {
         starts.emplace_back(
