@@ -270,6 +270,19 @@ def route_checks(tool, ref, tmp, base):
             rb = run(tool, 'route', *base, '--threads', '1', '--out', stream, *sel, *extra, '--journeys-format', 'binary')
             check('route fails on %s in binary format the same way' % name, err(rb) == err(r), rb.stderr[-300:])
 
+    # Corrupt real predecessors after the search. An earlier version returned
+    # exit 3 but left a complete-looking file containing only the valid rows.
+    for fmt in ('binary', 'csv'):
+        target = os.path.join(tmp, 'previous-' + fmt)
+        with open(target, 'wb') as f:
+            f.write(b'previous result')
+        r = run(tool, 'route', *base, '--threads', '1', '--out', stream,
+                '--origin-from', '0', '--origin-to', '2000', '--journeys-tree', 'native',
+                '--journeys-fault', 'walk-from', '--journeys-format', fmt, '--journeys-out', target)
+        with open(target, 'rb') as f:
+            previous = f.read(16)
+        check('invalid journeys preserve previous ' + fmt, r.returncode == 3 and previous == b'previous result', r.stderr[-300:])
+
 
 def main():
     argv = sys.argv[1:]

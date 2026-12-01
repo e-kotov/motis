@@ -1107,6 +1107,46 @@ void open_output(std::ofstream& f,
   }
 }
 
+// Keep any previous journey file until every itinerary and output has passed.
+// Named pipes and devices are streams and must be opened at their actual path.
+struct journey_output {
+  fs::path target_, directory_, pending_;
+  std::ofstream stream_;
+
+  void open(fs::path const& path) {
+    auto const status = fs::status(path);
+    if (fs::exists(status) && !fs::is_regular_file(status)) {
+      open_output(stream_, path, std::ios::out | std::ios::binary, "--journeys-out");
+      return;
+    }
+    target_ = fs::is_symlink(path) ? fs::weakly_canonical(path.parent_path() / fs::read_symlink(path)) : path;
+    auto name = (target_.parent_path() / ".motis-journeys-XXXXXX").string();
+    if (::mkdtemp(name.data()) == nullptr) {
+      throw std::runtime_error(fmt::format("--journeys-out: cannot open {} for writing", path.string()));
+    }
+    directory_ = name;
+    pending_ = directory_ / "journeys";
+    open_output(stream_, pending_, std::ios::out | std::ios::binary, "--journeys-out");
+    if (fs::is_regular_file(status)) {
+      fs::permissions(pending_, status.permissions());
+    }
+  }
+
+  void publish() {
+    if (!pending_.empty()) {
+      fs::rename(pending_, target_);
+    }
+  }
+
+  ~journey_output() {
+    std::error_code ec;
+    if (!directory_.empty()) {
+      fs::remove(pending_, ec);
+      fs::remove(directory_, ec);
+    }
+  }
+};
+
 // r5r-style outputs of one window, shared by `route --r5r-out` and
 // `r5r-reduce` (the computation is motis::accessibility::r5r_reducer).
 // ttm.bin: magic "VRR5TTM1", u32 version 1, u32 n_dests, u32 n_percentiles,
@@ -2233,10 +2273,10 @@ int cmd_route(args const& a) {
     out.write(reinterpret_cast<char const*>(&t), sizeof(t));
   }
 
-  auto jout = std::ofstream{};
+  auto journey_file = journey_output{};
+  auto& jout = journey_file.stream_;
   if (!journeys_out.empty()) {
-    open_output(jout, journeys_out, std::ios::out | std::ios::binary,
-                "--journeys-out");
+    journey_file.open(journeys_out);
     jout << (binary_journeys ? macc::journey_file_header() : std::string{macc::kJourneyCsvHeader});
   }
   // Fixed before the workers start; they never ask the stream object.
@@ -2540,6 +2580,7 @@ int cmd_route(args const& a) {
                  jstats.bad() + jstats_scan.bad());
     return 3;
   }
+  journey_file.publish();
   return 0;
 }
 
