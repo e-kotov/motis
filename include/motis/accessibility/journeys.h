@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <bit>
 #include <cstdint>
 #include <iterator>
@@ -67,7 +68,8 @@ struct journey_stats {
   std::uint64_t origins_{}, labels_{}, journeys_{}, direct_{}, legs_{},
       rides_{}, emitted_{};
   std::uint64_t bad_walk_parent_{}, bad_base_{}, bad_pair_{}, bad_rides_{},
-      bad_ride_arrival_{};
+      bad_ride_arrival_{}, bad_chain_{};
+  std::uint64_t pairs_differing_{};  // --journeys-tree compare
   std::uint64_t sum_{}, xor_{};
   std::uint64_t tree_ns_{}, pairs_ns_{}, emit_ns_{};
 
@@ -84,6 +86,8 @@ struct journey_stats {
     bad_base_ += o.bad_base_;
     bad_pair_ += o.bad_pair_;
     bad_rides_ += o.bad_rides_;
+    bad_chain_ += o.bad_chain_;
+    pairs_differing_ += o.pairs_differing_;
     sum_ += o.sum_;
     xor_ ^= o.xor_;
     tree_ns_ += o.tree_ns_;
@@ -92,7 +96,7 @@ struct journey_stats {
   }
   std::uint64_t bad() const {
     return bad_walk_parent_ + bad_base_ + bad_pair_ + bad_rides_ +
-           bad_ride_arrival_;
+           bad_ride_arrival_ + bad_chain_;
   }
 };
 
@@ -180,6 +184,7 @@ struct journey_ctx {
              nigiri::delta_t const worst) {
     namespace n = nigiri;
     namespace r = nigiri::routing;
+    native_ = false;
     auto const n_loc = static_cast<std::uint32_t>(tt.n_locations());
     if (tmp_.size() != n_loc) {
       tmp_.resize(n_loc);
@@ -445,10 +450,238 @@ struct journey_ctx {
     st_.labels_ += labels_.size();
   }
 
+  // ---------------------------------------------- native predecessors
+  // --journeys-tree native: the Nigiri search recorded the parent
+  // of every arrival (raptor_state::one_to_all_preds_). No second scan: the
+  // chain of an egress stop is read when a destination first uses it. Every
+  // link is checked against the timetable and Nigiri's round times (ride
+  // arrival recomputed from the transport, boarding not before the arrival
+  // at the boarding stop, transfer / footpath duration giving the round
+  // time, round 0 equal to a start); a link that fails is counted in
+  // bad_chain_ and fails the run. The labels and therefore the CSV lines and
+  // the digest have the same form as the scan's.
+  static constexpr auto kUnbuilt = std::uint32_t{0xFFFFFFFEU};
+  bool native_{false};
+  std::vector<std::uint32_t> base_stamp_;  // origin stamp of the base_* entry
+  std::uint32_t stamp_{};
+  nigiri::routing::raptor_state const* nstate_{};  // the worker's reused state
+  // Copies of the query values the chains need: the chains are read in
+  // `pairs`, after the per-departure query is gone.
+  std::vector<nigiri::routing::offset> nstarts_;
+  nigiri::unixtime_t nstart_time_{};
+  nigiri::routing::location_match_mode nmatch_{};
+  nigiri::profile_idx_t nprf_{};
+  nigiri::routing::transfer_time_settings ntts_{};
+  nigiri::day_idx_t nbase_{};
+  date::sys_days nbase_day_{};
+
+  template <typename TT>
+  void begin_native(TT const& tt,
+                    nigiri::routing::query const& q,
+                    nigiri::routing::raptor_state const& state,
+                    nigiri::day_idx_t const base) {
+    auto const n_loc = static_cast<std::uint32_t>(tt.n_locations());
+    if (base_stamp_.size() != n_loc) {
+      base_time_.resize(n_loc);
+      base_label_.resize(n_loc);
+      base_round_.resize(n_loc);
+      base_stamp_.assign(n_loc, 0U);
+    }
+    if (++stamp_ == 0U) {
+      std::fill(begin(base_stamp_), end(base_stamp_), 0U);
+      ++stamp_;
+    }
+    native_ = true;
+    nstate_ = &state;
+    nstarts_.assign(begin(q.start_), end(q.start_));
+    nstart_time_ = std::get<nigiri::unixtime_t>(q.start_time_);
+    nmatch_ = q.start_match_mode_;
+    nprf_ = q.prf_idx_;
+    ntts_ = q.transfer_time_settings_;
+    nbase_ = base;
+    nbase_day_ = tt.internal_interval_days().from_ +
+                 static_cast<int>(to_idx(base)) * date::days{1};
+    start_ =
+        nigiri::unix_to_delta(nbase_day_, std::get<nigiri::unixtime_t>(q.start_time_));
+    labels_.clear();
+    ++st_.origins_;
+  }
+
+  std::uint32_t chain_fail() {
+    ++st_.bad_chain_;
+    return jlabel::kNone;
+  }
+
+  // Round r >= 1 ride arrival at x (tmp_ set in round r).
+  template <typename TT>
+  std::uint32_t native_ride(TT const& tt,
+                            std::uint32_t const x,
+                            unsigned const r) {
+    if (r == 0U) {
+      return chain_fail();
+    }
+    auto const& rp = nstate_->one_to_all_preds_.ride_[r][x];
+    auto const t = rp.t_;
+    if (to_idx(t) >= tt.transport_route_.size()) {
+      return chain_fail();
+    }
+    auto const route = tt.transport_route_[t];
+    auto const seq = tt.route_location_seq_[route];
+    if (!(rp.board_ < rp.alight_ && rp.alight_ < seq.size())) {
+      return chain_fail();
+    }
+    auto const bs = nigiri::stop{seq[rp.board_]};
+    auto const as = nigiri::stop{seq[rp.alight_]};
+    if (to_idx(as.location_idx()) != x || !bs.in_allowed() ||
+        !as.out_allowed() || !tt.is_transport_active(t, rp.day_)) {
+      return chain_fail();
+    }
+    auto const rti = tt.route_times_[route];
+    auto const* const off =
+        &tt.pattern_offsets_[rti.pattern_start_] +
+        (rti.n_patterns_ == 1U
+             ? 0U
+             : static_cast<unsigned>(tt.transport_pattern_[t]));
+    auto const first = static_cast<int>(nigiri::clamp(
+        (static_cast<int>(to_idx(rp.day_)) - static_cast<int>(to_idx(nbase_))) *
+            1440 +
+        static_cast<std::int16_t>(tt.transport_first_dep_[t].count())));
+    auto const at = [&](unsigned const i, nigiri::event_type const ev) {
+      return nigiri::clamp(
+          first +
+          off[nigiri::event_idx(static_cast<nigiri::stop_idx_t>(i), ev) * rti.n_patterns_]
+              .count());
+    };
+    auto const parent = native_walk(tt, to_idx(bs.location_idx()), r - 1U);
+    if (parent == jlabel::kNone) {
+      return jlabel::kNone;
+    }
+    if (labels_[parent].time_ > at(rp.board_, nigiri::event_type::kDep)) {
+      return chain_fail();
+    }
+    labels_.push_back(
+        {.parent_ = parent,
+         .loc_ = x,
+         .a_ = to_idx(t),
+         .time_ = at(rp.alight_, nigiri::event_type::kArr),
+         .day_ = static_cast<std::uint16_t>(to_idx(rp.day_)),
+         .board_ = static_cast<std::uint16_t>(rp.board_),
+         .alight_ = static_cast<std::uint16_t>(rp.alight_),
+         .kind_ = jlabel::kRide,
+         .rides_ = static_cast<std::uint8_t>(labels_[parent].rides_ + 1U)});
+    return static_cast<std::uint32_t>(labels_.size() - 1U);
+  }
+
+  // Round r arrival on foot at x (round_times_): a start (r = 0) or a ride
+  // arrival of round r plus a transfer or footpath.
+  template <typename TT>
+  std::uint32_t native_walk(TT const& tt,
+                            std::uint32_t const x,
+                            unsigned const r) {
+    namespace rr = nigiri::routing;
+    auto const n_loc = static_cast<std::size_t>(tt.n_locations());
+    auto const v = nstate_->round_times_storage_[r * n_loc + x];
+    if (v == kInvalid) {
+      return chain_fail();
+    }
+    if (r == 0U) {
+      auto const start_time = nstart_time_;
+      for (auto const& s : nstarts_) {
+        auto found = false;
+        rr::for_each_meta(tt, rr::rt_virts(nullptr, nprf_), nmatch_, s.target(),
+                          [&](nigiri::location_idx_t const m) {
+                            found |=
+                                to_idx(m) == x &&
+                                nigiri::unix_to_delta(
+                                    nbase_day_, start_time + s.duration()) == v;
+                          });
+        if (found) {
+          labels_.push_back({.parent_ = jlabel::kNone,
+                             .loc_ = x,
+                             .a_ = to_idx(s.target()),
+                             .time_ = v,
+                             .kind_ = jlabel::kAccess,
+                             .rides_ = 0U});
+          return static_cast<std::uint32_t>(labels_.size() - 1U);
+        }
+      }
+      return chain_fail();
+    }
+    auto const& wp = nstate_->one_to_all_preds_.walk_[r][x];
+    auto const from = to_idx(wp.from_);
+    if (wp.ride_round_ != r || from >= n_loc) {
+      return chain_fail();
+    }
+    auto const parent = native_ride(tt, from, r);
+    if (parent == jlabel::kNone) {
+      return jlabel::kNone;
+    }
+    auto const& tts = ntts_;
+    auto const ride_at = labels_[parent].time_;
+    auto ok = false;
+    if (wp.kind_ == rr::one_to_all_walk_pred::kTransfer) {
+      auto const t = tt.locations_.transfer_time_[nigiri::location_idx_t{x}];
+      ok = from == x && t != nigiri::kNoTransferAllowed &&
+           nigiri::clamp(ride_at + rr::adjusted_transfer_time(
+                                  tts, static_cast<int>(t.count()))) == v;
+    } else {
+      for (auto const& fp :
+           tt.locations_.footpaths_out_[nprf_][nigiri::location_idx_t{from}]) {
+        ok |= to_idx(fp.target()) == x &&
+              nigiri::clamp(ride_at +
+                       rr::adjusted_transfer_time(
+                           tts, static_cast<int>(fp.duration().count()))) == v;
+      }
+    }
+    if (!ok) {
+      return chain_fail();
+    }
+    labels_.push_back({.parent_ = parent,
+                       .loc_ = x,
+                       .a_ = from,
+                       .time_ = v,
+                       .kind_ = wp.kind_ == rr::one_to_all_walk_pred::kTransfer
+                                    ? jlabel::kTransfer
+                                    : jlabel::kFootpath,
+                       .rides_ = labels_[parent].rides_});
+    return static_cast<std::uint32_t>(labels_.size() - 1U);
+  }
+
+  // The label of the arrival the egress loop read at stop s (its round and
+  // time were stored by check_base); kNone if a link does not hold.
+  template <typename TT>
+  std::uint32_t native_base(TT const& tt, std::uint32_t const s) {
+    auto const k = static_cast<unsigned>(base_round_[s]);
+    auto const& a = nstate_->one_to_all_preds_.arrival_[k][s];
+    auto const src = to_idx(a.src_);
+    if (src >= tt.n_locations() ||
+        to_idx(tt.locations_.get_base_idx(a.src_)) != s ||
+        (a.by_walk_ && src != s) || (!a.by_walk_ && a.round_ != k)) {
+      return chain_fail();
+    }
+    auto const id =
+        a.by_walk_ ? native_walk(tt, s, k) : native_ride(tt, src, k);
+    if (id == jlabel::kNone) {
+      return jlabel::kNone;
+    }
+    if (labels_[id].time_ != base_time_[s]) {
+      ++st_.bad_base_;
+      return jlabel::kNone;
+    }
+    return id;
+  }
+
   // Called by the egress loop for every stop it propagates from.
   void check_base(std::uint32_t const s,
                   nigiri::delta_t const arrival,
                   std::uint8_t const round) {
+    if (native_) {
+      base_time_[s] = arrival;
+      base_round_[s] = round;
+      base_stamp_[s] = stamp_;
+      base_label_[s] = kUnbuilt;
+      return;
+    }
     if (base_time_[s] != arrival || base_round_[s] != round) {
       ++st_.bad_base_;
     }
@@ -464,16 +697,21 @@ struct journey_ctx {
   // hashed (and handed to the sink if `emit`). The digest of a run is the
   // wrapping sum and the xor of the journey hashes.
   template <typename T, typename Sink>
-  void pairs(std::uint32_t const o,
+  void pairs(nigiri::timetable const& tt,
+             std::uint32_t const o,
              std::int64_t const dep_unix_minutes,
              T const* const row_tt,
              std::uint8_t const* const row_tr,
              std::uint32_t const* const row_via,
              std::uint32_t const n_dests,
              bool const emit,
-             Sink& sink) {
+             Sink& sink,
+             std::uint64_t* const hashes = nullptr) {
     constexpr auto kUnreachableT = std::numeric_limits<T>::max();
     for (auto d = 0U; d != n_dests; ++d) {
+      if (hashes != nullptr) {
+        hashes[d] = 0U;
+      }
       if (row_tt[d] == kUnreachableT) {
         continue;
       }
@@ -486,6 +724,9 @@ struct journey_ctx {
         h = mix(h, 0xD1U);
         st_.sum_ += h;
         st_.xor_ ^= h;
+        if (hashes != nullptr) {
+          hashes[d] = h;
+        }
         if (emit) {
           sink.direct(o, d, dep_unix_minutes, static_cast<unsigned>(row_tt[d]),
                       static_cast<unsigned>(row_tr[d]));
@@ -494,6 +735,18 @@ struct journey_ctx {
         continue;
       }
       auto const s = row_via[d];
+      if (native_ && s != kNoStop) {
+        if (base_stamp_[s] != stamp_) {
+          ++st_.bad_pair_;
+          continue;
+        }
+        if (base_label_[s] == kUnbuilt) {
+          base_label_[s] = native_base(tt, s);
+        }
+        if (base_label_[s] == jlabel::kNone) {
+          continue;  // counted in bad_chain_ / bad_base_ when it was read
+        }
+      }
       auto const egress = s == kNoStop
                               ? std::int64_t{-1}
                               : static_cast<std::int64_t>(row_tt[d]) -
@@ -528,6 +781,9 @@ struct journey_ctx {
       st_.rides_ += last.rides_;
       st_.sum_ += h;
       st_.xor_ ^= h;
+      if (hashes != nullptr) {
+        hashes[d] = h;
+      }
       if (!emit) {
         continue;
       }

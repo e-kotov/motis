@@ -2096,6 +2096,28 @@ int cmd_route(args const& a) {
   auto const journeys = a.has("journeys") || !journeys_out.empty();
   auto const journeys_every =
       static_cast<std::uint32_t>(a.checked("journeys-every", 1, 1, kMaxPoints));
+  // --journeys-tree: native reads the predecessors the Nigiri
+  // search recorded; scan rebuilds the itineraries by a second scan of the
+  // routes after each search (the earlier method); compare runs both, keeps
+  // the native journeys and counts the pairs whose itineraries differ.
+  auto const journeys_tree = a.str("journeys-tree", "scan");
+  if (journeys_tree != "native" && journeys_tree != "scan" &&
+      journeys_tree != "compare") {
+    throw std::runtime_error("--journeys-tree must be native, scan or compare");
+  }
+  // --journeys-fault KIND (checks only): corrupts every recorded predecessor
+  // of one kind after each search, so that the built-in chain checks must
+  // fail the run (negative control). Kinds: arrival-round, walk-from,
+  // ride-transport, ride-board.
+  auto const journeys_fault = a.str("journeys-fault", "");
+  if (!journeys_fault.empty() && journeys_fault != "arrival-round" &&
+      journeys_fault != "walk-from" && journeys_fault != "ride-transport" &&
+      journeys_fault != "ride-board") {
+    throw std::runtime_error("unknown --journeys-fault");
+  }
+  auto const tree_scan = journeys && journeys_tree == "scan";
+  auto const tree_compare = journeys && journeys_tree == "compare";
+  auto const native_preds = journeys && !tree_scan;
   if (journeys && (target_stops || range || !reuse_state || dep_count != 1U ||
                    !with_transfers || !with_via || egress_round0 ||
                    macc::kHasReusableOneToAll<n::timetable>)) {
@@ -2222,6 +2244,7 @@ int cmd_route(args const& a) {
   auto jout_mutex = std::mutex{};
   auto jout_bytes = std::uint64_t{0U};
   auto jstats = journey_stats{};
+  auto jstats_scan = journey_stats{};
 
   auto write_mutex = std::mutex{};
   auto next = std::atomic_size_t{0U};
@@ -2261,6 +2284,9 @@ int cmd_route(args const& a) {
       .reuse_state_ = reuse_state,
       .range_ = range,
       .journeys_ = journeys,
+      .native_preds_ = native_preds,
+      .compare_trees_ = tree_compare,
+      .journeys_fault_ = journeys_fault,
       .window_base_ = window_base,
       .clasz_mask_ = clasz_mask};
   auto worker_t = [&](auto const type_tag, auto const stats_tag) {
@@ -2273,6 +2299,9 @@ int cmd_route(args const& a) {
     auto const& tr_buf = w.tr_buf_;
     auto const& via_buf = w.via_buf_;
     auto& jc = w.jc_;
+    auto& jx = w.scan_jc_;
+    auto hn = std::vector<std::uint64_t>(tree_compare ? n_dests : 0U);
+    auto hs = std::vector<std::uint64_t>(tree_compare ? n_dests : 0U);
     auto tm = macc::search_timers{};
     auto st = egress_stats_t{};
     auto dg = row_digest_t{};
@@ -2311,8 +2340,15 @@ int cmd_route(args const& a) {
         auto const tp = clock_t_::now();
         auto const emit = emit_journeys && o % journeys_every == 0U;
         jcsv.clear();
-        jc.pairs(o, dep_start, tt_buf.data(), tr_buf.data(), via_buf.data(),
-                 n_dests, emit, jsink);
+        jc.pairs(tt, o, dep_start, tt_buf.data(), tr_buf.data(), via_buf.data(),
+                 n_dests, emit, jsink, tree_compare ? hn.data() : nullptr);
+        if (tree_compare) {
+          jx.pairs(tt, o, dep_start, tt_buf.data(), tr_buf.data(), via_buf.data(),
+                   n_dests, false, jsink, hs.data());
+          for (auto d = 0U; d != n_dests; ++d) {
+            jc.st_.pairs_differing_ += hn[d] != hs[d] ? 1U : 0U;
+          }
+        }
         auto const te = clock_t_::now();
         jc.st_.pairs_ns_ += ns_between(tp, te);
         if (emit) {
@@ -2378,6 +2414,7 @@ int cmd_route(args const& a) {
     stats.merge(st);
     digest.merge(dg);
     jstats.merge(jc.st_);
+    jstats_scan.merge(jx.st_);
   };
   auto worker = [&]() {
     auto const run = [&](auto const type_tag) {
@@ -2463,15 +2500,28 @@ int cmd_route(args const& a) {
                 "\"digest\":{{\"sum\":\"{:016x}\",\"xor\":\"{:016x}\"}},"
                 "\"invalid\":{},\"bad_walk_parent\":{},\"bad_egress_stop\":{},"
                 "\"bad_pair\":{},\"bad_rides\":{},\"bad_ride_arrival\":{},"
+                "\"bad_chain\":{},\"tree\":\"{}\","
                 "\"tree_thread_ms\":{:.3f},"
-                "\"pairs_thread_ms\":{:.3f},\"emit_thread_ms\":{:.3f}}}",
+                "\"pairs_thread_ms\":{:.3f},\"emit_thread_ms\":{:.3f}{}}}",
                 jstats.origins_, jstats.labels_, jstats.journeys_,
                 jstats.direct_, jstats.legs_, jstats.rides_, jstats.emitted_,
                 journeys_every, journeys_format, jstats.sum_, jstats.xor_, jstats.bad(),
                 jstats.bad_walk_parent_, jstats.bad_base_, jstats.bad_pair_,
-                jstats.bad_rides_, jstats.bad_ride_arrival_,
-                jstats.tree_ns_ / 1e6, jstats.pairs_ns_ / 1e6,
-                jstats.emit_ns_ / 1e6)
+                jstats.bad_rides_, jstats.bad_ride_arrival_, jstats.bad_chain_,
+                journeys_tree, jstats.tree_ns_ / 1e6, jstats.pairs_ns_ / 1e6,
+                jstats.emit_ns_ / 1e6,
+                tree_compare
+                    ? fmt::format(
+                          ",\"pairs_differing\":{},\"scan\":{{\"journeys\":{},"
+                          "\"legs\":{},\"rides\":{},\"labels\":{},"
+                          "\"digest\":{{\"sum\":\"{:016x}\",\"xor\":\"{:016x}"
+                          "\"}},"
+                          "\"invalid\":{}}}",
+                          jstats.pairs_differing_, jstats_scan.journeys_,
+                          jstats_scan.legs_, jstats_scan.rides_,
+                          jstats_scan.labels_, jstats_scan.sum_,
+                          jstats_scan.xor_, jstats_scan.bad())
+                    : std::string{})
           : std::string{});
   if (!timing_path.empty()) {
     auto tj = std::ofstream{};
@@ -2484,10 +2534,10 @@ int cmd_route(args const& a) {
     }
   }
   fmt::println(stderr, "{}", json);
-  if (journeys && jstats.bad() != 0U) {
+  if (journeys && jstats.bad() + jstats_scan.bad() != 0U) {
     fmt::println(stderr,
                  "error: {} journeys or labels disagree with the search",
-                 jstats.bad());
+                 jstats.bad() + jstats_scan.bad());
     return 3;
   }
   return 0;

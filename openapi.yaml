@@ -6722,6 +6722,15 @@ components:
             maximum direct walk in seconds (0: no direct walk). Defaults to `maxPreTransitTime`.
             Limited by server config variable `street_routing_max_direct_seconds`.
           type: integer
+        journeyTree:
+          type: string
+          enum: ["scan", "native"]
+          default: "scan"
+          description: |
+            Selects how to recover a journey. The default preserves the batch
+            tool's choice between equally fast trips. Native tracking uses the
+            predecessor recorded during the Nigiri search. A tied journey can
+            use different legs at the same duration and transfer count.
         egressRounds:
           description: |
             `transit` (default, as the one-to-many endpoint): egress only after a vehicle;

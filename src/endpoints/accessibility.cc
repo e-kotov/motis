@@ -675,6 +675,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
 
   // --- product options
   auto const journeys = prod == product::kJourneys;
+  auto const journey_tree = string(body, "journeyTree", "scan");
+  utl::verify<net::bad_request_exception>(
+      journey_tree == "scan" || journey_tree == "native",
+      "journeyTree must be scan or native");
   auto const with_transfers =
       journeys || (prod == product::kMatrix && boolean(body, "withTransfers",
                                                        false));
@@ -763,6 +767,7 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       .reuse_state_ = true,
       .range_ = range,
       .journeys_ = journeys,
+      .native_preds_ = journeys && journey_tree == "native",
       .window_base_ = window_base,
       .clasz_mask_ = to_clasz_mask(std::vector{api::ModeEnum::TRANSIT})};
 
@@ -984,10 +989,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
         }
         case product::kJourneys:
           if (csv || binary) {
-            w.jc_.pairs(o, dep_start, tt_buf, w.tr_buf_.data(),
+            w.jc_.pairs(tt, o, dep_start, tt_buf, w.tr_buf_.data(),
                         w.via_buf_.data(), n_dests, true, file_sink);
           } else {
-            w.jc_.pairs(o, dep_start, tt_buf, w.tr_buf_.data(),
+            w.jc_.pairs(tt, o, dep_start, tt_buf, w.tr_buf_.data(),
                         w.via_buf_.data(), n_dests, true, json_sink);
           }
           break;

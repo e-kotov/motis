@@ -32,7 +32,7 @@ motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A
                                [--origin-from I --origin-to J | --origin-list I,J,..] [--with-transfers] [--with-egress-stop] \
                                [--threads T] [--pin-threads] [--reuse-state] [--range] [--discard] [--out stream.bin] [--timing-json t.json] \
                                [--egress-stats] [--row-digest] [--stream-encoding dense|sparse] \
-                               [--journeys] [--journeys-out J [--journeys-every N] [--journeys-format csv|binary]] \
+                               [--journeys] [--journeys-tree scan|native|compare] [--journeys-out J [--journeys-every N] [--journeys-format csv|binary]] \
                                [--r5r-out DIR [--percentiles P,..] [--opportunities cells.csv --opportunity-columns C,.. \
                                 --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD]]]
 ```
@@ -172,10 +172,12 @@ Bounds and modes:
 - `--journeys` builds one itinerary per reachable (origin, destination) pair. It
   needs `--target dests`, one departure, `--reuse-state`, `--with-transfers`,
   `--with-egress-stop` and transit-only egress. The records are unchanged: the
-  arrival times are those of the Nigiri search. After each search the tool walks
-  the rounds again, boards with Nigiri's rule and records the transport and
-  boarding stop behind every arrival; a round time reached on foot is attached
-  to the ride arrival of the same round that explains it. Every reachable
+  arrival times come from Nigiri. The default `--journeys-tree scan` preserves
+  the batch tool's choice of legs when multiple journeys tie. The
+  `--journeys-tree native` option records the boarding stop and vehicle as
+  Nigiri searches. It avoids the second scan. It can select other legs with
+  the same duration and transfer count. Compare both selections with
+  `--journeys-tree compare` and inspect `pairs_differing`. Every reachable
   destination's itinerary is then read out (access walk, rides, transfers and
   footpaths, egress walk; a direct walk is one leg) and hashed. The timing JSON
   gets a `journeys` object: `journeys`, `direct_walks`, `legs`, `rides`, an
@@ -397,7 +399,7 @@ come in any order. Each record is:
   - stops: k = 0..15 vehicles, 255 unreachable.
 - optional `u32` egress_stop `[dep][dest]`: 0xFFFFFFFF = none
 
-The payload is arrival times only. **No journeys are reconstructed.**
+The matrix stores arrival times. Use `--journeys-out` for the separate itinerary file.
 
 ### Sparse records (`--stream-encoding sparse`, version 2)
 

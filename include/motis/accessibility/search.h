@@ -1,5 +1,7 @@
 #pragma once
 
+#include <string_view>
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -65,7 +67,7 @@ constexpr bool kHasReusableOneToAll =
 // `finish` = false leaves one_to_all_arrivals_ as the search wrote them (the
 // caller then applies the finish rule itself, see the egress loop) and saves
 // the pass over all rounds and locations.
-template <typename TT>
+template <bool Preds = false, typename TT>
 nigiri::routing::raptor_state const& one_to_all_reuse(
     TT const& tt,
     nigiri::routing::query const& q,
@@ -97,7 +99,7 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
                        .count()};
   auto ra =
       r::raptor<n::direction::kForward, false, kVias,
-                r::search_mode::kOneToAll>{tt,
+                r::search_mode::kOneToAll, Preds>{tt,
                                            nullptr,
                                            c.state_,
                                            c.is_dest_,
@@ -202,6 +204,9 @@ struct search_settings {
   bool reuse_state_{true};
   bool range_{false};
   bool journeys_{false};  // build the journey tree (one departure)
+  bool native_preds_{false};
+  bool compare_trees_{false};
+  std::string_view journeys_fault_{};  // deliberate CLI validation faults
   nigiri::day_idx_t window_base_{};
   nigiri::routing::clasz_mask_t clasz_mask_{};
 };
@@ -232,6 +237,7 @@ struct search_worker {
   std::vector<std::uint8_t> tr_buf_;  // transfer codes, if requested
   std::vector<std::uint32_t> via_buf_;  // egress stops, if requested
   journey_ctx jc_;
+  journey_ctx scan_jc_;  // allocated label storage only when comparing trees
 };
 
 // One origin: fills w.tt_buf_ (and tr/via if sized) for every departure.
@@ -325,14 +331,43 @@ void route_origin(nigiri::timetable const& tt,
     auto const& state =
         s.range_ ? w.range_out_
                  : (s.reuse_state_
-                        ? one_to_all_reuse(tt, q, rctx, s.target_stops_)
+                        ? (s.journeys_ && s.native_preds_
+                               ? one_to_all_reuse<true>(tt, q, rctx, s.target_stops_)
+                               : one_to_all_reuse(tt, q, rctx, s.target_stops_))
                         : fresh);
     auto tr = clock_t_::now();
     tm.kernel_ns_ += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(tr - tk).count());
     ++tm.queries_;
     if (s.journeys_) {
-      jc.build(tt, q, rctx.state_, rctx.base_, rctx.worst_);
+      if (s.native_preds_ && !s.journeys_fault_.empty()) {
+        auto& p = rctx.state_.one_to_all_preds_;
+        auto const n_loc = static_cast<std::uint32_t>(tt.n_locations());
+        for (auto k = 0U; k != n::routing::kMaxTransfers + 2U; ++k) {
+          for (auto l = 0U; l != n_loc; ++l) {
+            if (s.journeys_fault_ == "arrival-round") {
+              p.arrival_[k][l].round_ ^= 1U;
+            } else if (s.journeys_fault_ == "walk-from") {
+              p.walk_[k][l].from_ = n::location_idx_t{
+                  (to_idx(p.walk_[k][l].from_) + 1U) % n_loc};
+            } else if (s.journeys_fault_ == "ride-transport") {
+              p.ride_[k][l].t_ = n::transport_idx_t{
+                  (to_idx(p.ride_[k][l].t_) + 1U) %
+                  static_cast<std::uint32_t>(tt.transport_route_.size())};
+            } else {
+              ++p.ride_[k][l].board_;
+            }
+          }
+        }
+      }
+      if (s.native_preds_) {
+        jc.begin_native(tt, q, rctx.state_, rctx.base_);
+      } else {
+        jc.build(tt, q, rctx.state_, rctx.base_, rctx.worst_);
+      }
+      if (s.compare_trees_) {
+        w.scan_jc_.build(tt, q, rctx.state_, rctx.base_, rctx.worst_);
+      }
       auto const tj = clock_t_::now();
       jc.st_.tree_ns_ += static_cast<std::uint64_t>(
           std::chrono::duration_cast<std::chrono::nanoseconds>(tj - tr)
@@ -400,6 +435,9 @@ void route_origin(nigiri::timetable const& tt,
         if (s.journeys_) {
           jc.check_base(l, static_cast<n::delta_t>(best - base_offset),
                         best_k);
+          if (s.compare_trees_) {
+            w.scan_jc_.check_base(l, static_cast<n::delta_t>(best - base_offset), best_k);
+          }
         }
         if constexpr (kStats) {
           ++st.stops_reached_;
