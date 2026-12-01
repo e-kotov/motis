@@ -251,6 +251,25 @@ def route_checks(tool, ref, tmp, base):
         r = run(tool, 'route', *base, '--threads', '1', '--out', stream, *sel, *extra)
         check('route rejects %s (exit 2)' % name, r.returncode == 2 and want in r.stderr, r.stderr[-300:])
 
+    # Errors of the default CSV path are those of the reference build; the binary format adds none.
+    # Compared: exit status and the last stderr line (earlier lines are timestamped log output).
+    err = lambda r: (r.returncode, r.stderr.rstrip(b'\n').rsplit(b'\n', 1)[-1])
+    missing = os.path.join(tmp, 'no-such-dir', 'j')
+    for name, extra in (('--journeys-out equal to --out', ['--journeys-out', stream]),
+                        ('--journeys-out in a missing directory', ['--journeys-out', missing]),
+                        ('--journeys with two departures', ['--journeys', '--dep-count', '2']),
+                        ('--journeys-every 0', ['--journeys-out', os.path.join(tmp, 'x.j'), '--journeys-every', '0']),
+                        ('an unknown option', ['--journeys-out', os.path.join(tmp, 'x.j'), '--no-such-option'])):
+        r = run(tool, 'route', *base, '--threads', '1', '--out', stream, *sel, *extra)
+        ok = r.returncode != 0
+        if ref:
+            rr = run(ref, 'route', *base, '--threads', '1', '--out', stream, *sel, *extra)
+            ok &= err(rr) == err(r) and err(r)[1].startswith(b'error: ')
+        check('route fails on %s as the reference does (exit %d)' % (name, r.returncode), ok, r.stderr[-300:])
+        if extra[0] == '--journeys-out' and name.startswith('--journeys-out'):
+            rb = run(tool, 'route', *base, '--threads', '1', '--out', stream, *sel, *extra, '--journeys-format', 'binary')
+            check('route fails on %s in binary format the same way' % name, err(rb) == err(r), rb.stderr[-300:])
+
 
 def main():
     argv = sys.argv[1:]
