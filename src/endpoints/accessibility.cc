@@ -684,9 +684,12 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       journeys || (prod == product::kMatrix && boolean(body, "withEgressStop",
                                                        false));
   if (journeys) {
+    // The journey rebuild reads the round times of the reused search, which a
+    // Nigiri one_to_all with a caller-owned state does not expose here.
+    utl::verify(!acc::kHasReusableOneToAll<n::timetable>,
+                "journeys are not available with this Nigiri build");
     utl::verify<net::bad_request_exception>(
-        dep_count == 1 && !range && egress_rounds == "transit" &&
-            !acc::kHasReusableOneToAll<n::timetable>,
+        dep_count == 1 && !range && egress_rounds == "transit",
         "journeys need one departure, no range and egressRounds transit");
     utl::verify<net::too_many_exception>(
         static_cast<std::uint64_t>(n_origins) * n_dests <= lim.max_journeys_,
