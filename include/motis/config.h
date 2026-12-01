@@ -298,6 +298,12 @@ struct config {
     unsigned max_destination_sets_{16U};  // stored sets (LRU)
     unsigned max_stored_destinations_{2000000U};  // over all stored sets
     unsigned max_concurrent_{0U};  // 0: n_threads - 1, at least 1
+    // A request that runs longer fails (422) and frees its slot; below the
+    // web server's 5-minute connection timeout.
+    unsigned max_request_seconds_{240U};
+    // Request bodies (all endpoints) may be this large when the accessibility
+    // endpoints are available; otherwise the web server's 1 MiB default holds.
+    unsigned max_request_megabytes_{64U};
   };
   accessibility get_accessibility() const {
     return accessibility_.value_or(accessibility{});

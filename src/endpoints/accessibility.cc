@@ -549,6 +549,8 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   auto const& tt = *routing_.tt_;
   auto const lim = config_.get_accessibility();
   auto const limits = config_.get_limits();
+  auto const deadline =
+      acc::clock_t_::now() + std::chrono::seconds{lim.max_request_seconds_};
   auto const body = parse_body(req);
 
   // --- destination set
@@ -686,9 +688,12 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       journeys || (prod == product::kMatrix && boolean(body, "withEgressStop",
                                                        false));
   if (journeys) {
+    // The journey rebuild reads the round times of the reused search, which a
+    // Nigiri one_to_all with a caller-owned state does not expose here.
+    utl::verify(!acc::kHasReusableOneToAll<n::timetable>,
+                "journeys are not available with this Nigiri build");
     utl::verify<net::bad_request_exception>(
-        dep_count == 1 && !range && egress_rounds == "transit" &&
-            !acc::kHasReusableOneToAll<n::timetable>,
+        dep_count == 1 && !range && egress_rounds == "transit",
         "journeys need one departure, no range and egressRounds transit");
     utl::verify<net::too_many_exception>(
         static_cast<std::uint64_t>(n_origins) * n_dests <= lim.max_journeys_,
@@ -857,6 +862,12 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       first_row = false;
     };
     for (auto o = 0U; o != n_origins; ++o) {
+      utl::verify<net::too_many_exception>(
+          acc::clock_t_::now() < deadline,
+          "the request ran longer than {} s and stopped after {} of {} "
+          "origins; send fewer origins or departures per request "
+          "(accessibility.max_request_seconds in config.yml)",
+          lim.max_request_seconds_, o, n_origins);
       starts.clear();
       for (auto const& c : access[o]) {
         starts.emplace_back(

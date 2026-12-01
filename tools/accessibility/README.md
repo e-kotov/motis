@@ -369,7 +369,11 @@ optional `accessibility:` section of `config.yml` (defaults in parentheses):
 `max_matrix_cells` (20000000 origins × destinations × departures),
 `max_journeys` (200000 pairs), `max_departures` (240), `max_destination_sets`
 (16), `max_stored_destinations` (2000000), `max_concurrent` (0: `n_threads − 1`,
-at least 1). `maxTravelTime` is limited by `limits.onetoall_max_travel_minutes`
+at least 1), `max_request_seconds` (240: a longer request fails with 422 and frees
+its slot, before the web server's 5-minute connection timeout) and
+`max_request_megabytes` (64: the request body limit of the whole server when these
+endpoints are available, instead of the web server's 1 MiB default; a set of
+200,000 destinations is a body of about 7 MiB). `maxTravelTime` is limited by `limits.onetoall_max_travel_minutes`
 and 1440, walking times by the `street_routing_*` limits, the matching distance by
 `max_max_matching_distance`.
 

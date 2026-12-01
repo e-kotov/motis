@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdint>
 #include <functional>
 #include <string_view>
 
@@ -42,6 +44,14 @@ int server(data d, config const& c, std::string_view const motis_version) {
 
   auto s = net::web_server{scheduler.runner_.ios()};
   s.set_timeout(std::chrono::minutes{5});
+  if (d.tt_ && d.w_) {
+    // Destination sets of the accessibility endpoints exceed the 1 MiB
+    // default body size beyond about 40,000 points.
+    s.set_request_body_limit(
+        std::max(std::uint64_t{1U} << 20U,
+                 std::uint64_t{c.get_accessibility().max_request_megabytes_}
+                     << 20U));
+  }
   s.on_http_request(std::ref(m));
 
   auto ec = boost::system::error_code{};
