@@ -29,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
@@ -430,9 +431,9 @@ std::vector<connector> read_connectors(fs::path const& p) {
     // arrivals; above one day they could wrap negative, which no valid
     // connector needs, so they are rejected.
     if (minutes > kMaxCap) {
-      throw std::runtime_error(
-          fmt::format("{}: connector minutes {} > {} in '{}'", p.string(),
-                      minutes, kMaxCap, line));
+      throw std::runtime_error(fmt::format(
+          "{}: connector minutes {} > {} in '{}'", p.string(), minutes,
+          kMaxCap, line));
     }
     out.push_back({parse_num<std::uint32_t>(parts[0]),
                    parse_num<std::uint32_t>(parts[1]), minutes});
@@ -491,8 +492,8 @@ struct csr {
       if (std::is_sorted(begin(minutes_) + b, begin(minutes_) + e)) {
         continue;
       }
-      auto const max_m =
-          *std::max_element(begin(minutes_) + b, begin(minutes_) + e);
+      auto const max_m = *std::max_element(begin(minutes_) + b,
+                                           begin(minutes_) + e);
       count.assign(static_cast<std::size_t>(max_m) + 2U, 0U);
       for (auto j = b; j != e; ++j) {
         ++count[minutes_[j] + 1U];
@@ -1680,11 +1681,11 @@ int cmd_r5r_reduce(args const& a) {
   auto reserved = std::array<char, 20>{};
   read_exact(reserved.data(), reserved.size(), "header");
   if (hdr[0] != 1U) {
-    throw std::runtime_error(
-        fmt::format("unsupported stream version {}{}", hdr[0],
-                    hdr[0] == kSparseFormatVersion
-                        ? " (sparse; convert it with `stream-decode` first)"
-                        : ""));
+    throw std::runtime_error(fmt::format(
+        "unsupported stream version {}{}", hdr[0],
+        hdr[0] == kSparseFormatVersion
+            ? " (sparse; convert it with `stream-decode` first)"
+            : ""));
   }
   auto const n_dests = hdr[2];
   auto const n_deps = hdr[3];
@@ -1818,8 +1819,9 @@ int cmd_stream_decode(args const& a) {
   auto tmpl = out_path.string() + ".partial-XXXXXX";
   auto const fd = ::mkstemp(tmpl.data());
   if (fd < 0) {
-    throw std::runtime_error(fmt::format(
-        "cannot create a temporary file next to {}", out_path.string()));
+    throw std::runtime_error(
+        fmt::format("cannot create a temporary file next to {}",
+                    out_path.string()));
   }
   struct partial_file {
     ~partial_file() {
@@ -1887,9 +1889,9 @@ int cmd_stream_decode(args const& a) {
     } else if (tag == kRecordBitmap) {
       ++n_sparse;
       if (4U + bitmap_bytes > remaining()) {
-        throw std::runtime_error(
-            fmt::format("truncated stream: bitmap of origin {} needs {} bytes",
-                        o, 4U + bitmap_bytes));
+        throw std::runtime_error(fmt::format(
+            "truncated stream: bitmap of origin {} needs {} bytes", o,
+            4U + bitmap_bytes));
       }
       auto n = std::uint32_t{};
       read_exact(&n, 4U, "reached count");
@@ -2046,15 +2048,15 @@ void range_step(n::timetable const& tt,
 // get_earliest_transport for a forward search without vias or real-time data)
 // and records the transport and boarding stop of every arrival that improves a
 // location. A walk label (a round-k arrival after a transfer or a footpath) is
-// attached to a ride arrival whose time plus the transfer or footpath duration
-// equals Nigiri's round time. The builder never changes or replaces a Nigiri
-// value: a walk label without such a ride, an egress stop whose tree arrival
-// or round differs from the value the egress loop read, and a journey whose
-// ride count differs from the record's transfer code are counted, and any
-// count above zero makes the run fail.
+// attached to the ride arrival of the same round whose time plus the transfer
+// or footpath duration equals Nigiri's round time. The builder never changes
+// or replaces a Nigiri value: a boarding whose round time has no such ride, an
+// egress stop whose tree arrival or round differs from the value the egress
+// loop read, and a journey whose ride count differs from the record's transfer
+// code are counted, and any count above zero makes the run fail.
 struct jlabel {
   static constexpr auto kNone = std::uint32_t{0xFFFFFFFFU};
-  enum kind : std::uint8_t { kAccess, kRide, kTransfer, kFootpath, kBroken };
+  enum kind : std::uint8_t { kAccess, kRide, kTransfer, kFootpath };
   std::uint32_t parent_{kNone};
   std::uint32_t loc_{};  // location reached
   std::uint32_t a_{};  // ride: transport; footpath: from; access: access stop
@@ -2105,6 +2107,8 @@ struct journey_ctx {
   std::vector<std::uint32_t> ride_label_;  // label of tmp_
   std::vector<std::uint8_t> ride_round_;  // round that set tmp_ (0: none)
   std::vector<std::uint32_t> walk_label_;  // label of the last round time
+  std::vector<std::uint8_t> walk_round_;  // its round + 1 (0: none)
+  std::vector<std::uint32_t> walked_, walked_next_;  // labelled last round
   std::vector<n::delta_t> base_time_;  // best arrival per base, rounds >= 1
   std::vector<std::uint32_t> base_label_;
   std::vector<std::uint8_t> base_round_;
@@ -2182,6 +2186,7 @@ struct journey_ctx {
       ride_label_.resize(n_loc);
       ride_round_.resize(n_loc);
       walk_label_.resize(n_loc);
+      walk_round_.resize(n_loc);
       base_time_.resize(n_loc);
       base_label_.resize(n_loc);
       base_round_.resize(n_loc);
@@ -2190,10 +2195,12 @@ struct journey_ctx {
     labels_.clear();
     std::fill(begin(tmp_), end(tmp_), kInvalid);
     std::fill(begin(ride_round_), end(ride_round_), std::uint8_t{0U});
+    std::fill(begin(walk_round_), end(walk_round_), std::uint8_t{0U});
     std::fill(begin(base_time_), end(base_time_), kInvalid);
     std::fill(begin(base_round_), end(base_round_), std::uint8_t{0U});
 
-    auto const rt = state.get_round_times<n::via_offset_t{0U}>();
+    // Round times without vias: one delta per location, one row per round.
+    auto const* const rt = state.round_times_storage_.data();
     auto const start_time = std::get<n::unixtime_t>(q.start_time_);
     auto const base_day = tt.internal_interval_days().from_ +
                           static_cast<int>(to_idx(base)) * date::days{1};
@@ -2207,13 +2214,12 @@ struct journey_ctx {
                          [&](n::location_idx_t const x) { fn(s, x); });
       }
     };
-    each_start([&](auto const&, n::location_idx_t const x) {
-      walk_label_[to_idx(x)] = jlabel::kNone;
-    });
+    walked_.clear();
     each_start([&](auto const& s, n::location_idx_t const x) {
       auto const t = n::unix_to_delta(base_day, start_time + s.duration());
-      if (walk_label_[to_idx(x)] == jlabel::kNone &&
-          rt[0U][to_idx(x)][0U] == t) {
+      if (walk_round_[to_idx(x)] == 0U && rt[to_idx(x)] == t) {
+        walk_round_[to_idx(x)] = 1U;
+        walked_.push_back(to_idx(x));
         walk_label_[to_idx(x)] = static_cast<std::uint32_t>(labels_.size());
         labels_.push_back({.parent_ = jlabel::kNone,
                            .loc_ = to_idx(x),
@@ -2227,28 +2233,19 @@ struct journey_ctx {
     auto const end_k =
         static_cast<unsigned>(std::min(q.max_transfers_, r::kMaxTransfers)) +
         2U;
-    for (auto k = 1U; k != end_k; ++k) {
+    auto const& tts = q.transfer_time_settings_;
+    for (auto k = 1U; k != end_k && !walked_.empty(); ++k) {
       // A round k-1 arrival can be boarded from iff Nigiri marked its station:
-      // every start in round 0, later every round time within the cap.
-      auto const prev = rt[k - 1U];
-      auto const usable = [&](std::uint32_t const l) {
-        auto const t = prev[l][0U];
-        return t != kInvalid && (k == 1U || t <= worst);
-      };
+      // every start in round 0, later every round time within the cap. Those
+      // are the locations labelled in the previous round.
+      auto const* const prev = rt + static_cast<std::size_t>(k - 1U) * n_loc;
+      auto const* const cur = prev + n_loc;
       std::fill(begin(route_mark_), end(route_mark_), std::uint64_t{0U});
-      auto any = false;
-      for (auto l = 0U; l != n_loc; ++l) {
-        if (!usable(l)) {
-          continue;
-        }
+      for (auto const l : walked_) {
         for (auto const x : tt.location_routes_[n::location_idx_t{l}]) {
-          any = true;
           route_mark_[to_idx(x) / 64U] |= std::uint64_t{1U}
                                           << (to_idx(x) % 64U);
         }
-      }
-      if (!any) {
-        break;
       }
 
       touched_.clear();
@@ -2326,10 +2323,17 @@ struct journey_ctx {
                 }
               }
             }
-            if (i == n_stops - 1U || !stp.in_allowed() || !usable(l)) {
+            if (i == n_stops - 1U || !stp.in_allowed()) {
               continue;
             }
-            auto const p = prev[l][0U];
+            auto const p = prev[l];
+            if (p == kInvalid || (k != 1U && p > worst)) {
+              continue;
+            }
+            if (walk_round_[l] != k) {  // a round time without a label
+              ++st_.bad_walk_parent_;
+              continue;
+            }
             auto const et_dep = et.is_valid() ? time_at(et_first, et_offsets, i,
                                                         n::event_type::kDep)
                                               : kInvalid;
@@ -2373,63 +2377,49 @@ struct journey_ctx {
         }
       }
 
-      // Walk labels of round k: Nigiri's round times within the cap.
-      auto const cur = rt[k];
-      auto const& tts = q.transfer_time_settings_;
-      for (auto l = 0U; l != n_loc; ++l) {
-        auto const v = cur[l][0U];
-        if (v == kInvalid || v > worst) {
-          continue;
+      // Walk labels of round k: Nigiri's round times within the cap. Each is
+      // a ride arrival of this round plus the location's transfer time or a
+      // footpath (a ride arrival of an earlier round was already relaxed
+      // then and cannot improve a location now).
+      walked_next_.clear();
+      auto const walk = [&](std::uint32_t const from, std::uint32_t const to,
+                            int const minutes, std::uint8_t const kind) {
+        auto const v = n::clamp(tmp_[from] + minutes);
+        if (cur[to] != v || v > worst || walk_round_[to] == k + 1U) {
+          return;
         }
-        auto lab = jlabel{.loc_ = l, .time_ = v, .kind_ = jlabel::kBroken};
-        auto exact = false;  // parent ride of this very round
-        auto const offer = [&](std::uint32_t const from,
-                               std::uint8_t const kind) {
-          if (lab.kind_ != jlabel::kBroken && ride_round_[from] != k) {
-            return;
-          }
-          lab.parent_ = ride_label_[from];
-          lab.a_ = from;
-          lab.kind_ = kind;
-          lab.rides_ = labels_[ride_label_[from]].rides_;
-          exact = ride_round_[from] == k;
-        };
-        if (tmp_[l] != kInvalid) {
-          auto const t = tt.locations_.transfer_time_[n::location_idx_t{l}];
-          if (t != n::kNoTransferAllowed &&
-              n::clamp(tmp_[l] + r::adjusted_transfer_time(
-                                     tts, static_cast<int>(t.count()))) == v) {
-            offer(l, jlabel::kTransfer);
-          }
+        walk_round_[to] = static_cast<std::uint8_t>(k + 1U);
+        walk_label_[to] = static_cast<std::uint32_t>(labels_.size());
+        walked_next_.push_back(to);
+        labels_.push_back({.parent_ = ride_label_[from],
+                           .loc_ = to,
+                           .a_ = from,
+                           .time_ = v,
+                           .kind_ = kind,
+                           .rides_ = labels_[ride_label_[from]].rides_});
+        if (to_idx(tt.locations_.get_base_idx(n::location_idx_t{to})) == to &&
+            v < base_time_[to]) {
+          base_time_[to] = v;
+          base_label_[to] = walk_label_[to];
+          base_round_[to] = static_cast<std::uint8_t>(k);
         }
-        if (!exact) {
-          for (auto const& fp :
-               tt.locations_.footpaths_in_[q.prf_idx_][n::location_idx_t{l}]) {
-            auto const from = to_idx(fp.target());
-            if (tmp_[from] != kInvalid &&
-                n::clamp(tmp_[from] +
-                         r::adjusted_transfer_time(
-                             tts, static_cast<int>(fp.duration().count()))) ==
-                    v) {
-              offer(from, jlabel::kFootpath);
-              if (exact) {
-                break;
-              }
-            }
-          }
+      };
+      for (auto const l : touched_) {
+        auto const t = tt.locations_.transfer_time_[n::location_idx_t{l}];
+        if (t != n::kNoTransferAllowed) {
+          walk(l, l,
+               r::adjusted_transfer_time(tts, static_cast<int>(t.count())),
+               jlabel::kTransfer);
         }
-        if (lab.kind_ == jlabel::kBroken) {
-          ++st_.bad_walk_parent_;
-        }
-        walk_label_[l] = static_cast<std::uint32_t>(labels_.size());
-        labels_.push_back(lab);
-        if (to_idx(tt.locations_.get_base_idx(n::location_idx_t{l})) == l &&
-            v < base_time_[l]) {
-          base_time_[l] = v;
-          base_label_[l] = walk_label_[l];
-          base_round_[l] = static_cast<std::uint8_t>(k);
+        for (auto const& fp :
+             tt.locations_.footpaths_out_[q.prf_idx_][n::location_idx_t{l}]) {
+          walk(l, to_idx(fp.target()),
+               r::adjusted_transfer_time(
+                   tts, static_cast<int>(fp.duration().count())),
+               jlabel::kFootpath);
         }
       }
+      std::swap(walked_, walked_next_);
     }
     ++st_.origins_;
     st_.labels_ += labels_.size();
@@ -2586,8 +2576,8 @@ struct egress_stats_t {
                 T const unreachable,
                 bool const with_transfers,
                 bool const with_via) {
-    auto const cell =
-        sizeof(T) + (with_transfers ? 1U : 0U) + (with_via ? 4U : 0U);
+    auto const cell = sizeof(T) + (with_transfers ? 1U : 0U) +
+                      (with_via ? 4U : 0U);
     for (auto r = 0U; r != n_rows; ++r) {
       auto const* row = tt + static_cast<std::size_t>(r) * n_dests;
       auto reached = std::uint64_t{0U};
@@ -2898,6 +2888,30 @@ int cmd_route(args const& a) {
         "--with-transfers, --with-egress-stop, --egress-rounds transit and a "
         "Nigiri whose one_to_all does not take a caller state");
   }
+  {
+    // The journey file must not be the stream or the timing file (by name
+    // or, for existing files, by identity).
+    auto const same_file = [](std::string const& x, std::string const& y) {
+      if (x.empty() || y.empty()) {
+        return false;
+      }
+      auto ec = std::error_code{};
+      auto const cx = fs::weakly_canonical(fs::absolute(x), ec);
+      auto const cy = fs::weakly_canonical(fs::absolute(y), ec);
+      if (!ec && cx == cy) {
+        return true;
+      }
+      ec.clear();
+      auto const eq =
+          fs::exists(x, ec) && fs::exists(y, ec) && fs::equivalent(x, y, ec);
+      return !ec && eq;
+    };
+    if (same_file(journeys_out, out_path) ||
+        same_file(journeys_out, timing_path)) {
+      throw std::runtime_error(
+          "--journeys-out must differ from --out and --timing-json");
+    }
+  }
 
   // r5r-style outputs (--r5r-out DIR): per origin, over the departures of the
   // window, percentiles of travel time to each destination (ttm.bin) and, with
@@ -2944,8 +2958,8 @@ int cmd_route(args const& a) {
   a.check_all_used();
   auto const conn_ms = ms_since(t_conn);
   auto n_egress_stops = std::uint64_t{0U};
-  for (auto s = std::size_t{0U}; egress_stats && s + 1U < egress.begin_.size();
-       ++s) {
+  for (auto s = std::size_t{0U};
+       egress_stats && s + 1U < egress.begin_.size(); ++s) {
     n_egress_stops += egress.begin_[s] != egress.begin_[s + 1U] ? 1U : 0U;
   }
   for (auto const v : access.value_) {
@@ -2992,6 +3006,10 @@ int cmd_route(args const& a) {
   auto jout = std::ofstream{};
   if (!journeys_out.empty()) {
     jout.open(journeys_out, std::ios::binary);
+    if (!jout) {
+      throw std::runtime_error(
+          fmt::format("cannot open {} for writing", journeys_out));
+    }
     jout << "origin,dest,dep_unix_minutes,minutes,transfers,legs\n";
   }
   auto jout_mutex = std::mutex{};
@@ -3053,8 +3071,8 @@ int cmd_route(args const& a) {
       std::fill(begin(tr_buf), end(tr_buf), kUnreachable);
       std::fill(begin(via_buf), end(via_buf), kNoStop);
       my_init_ns += static_cast<std::uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t_::now() -
-                                                               ti)
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              clock_t_::now() - ti)
               .count());
       auto starts = std::vector<n::routing::offset>{};
       for (auto j = access.begin_[o]; j != access.begin_[o + 1U]; ++j) {
@@ -3194,9 +3212,9 @@ int cmd_route(args const& a) {
               ++st.stops_reached_;
               st.links_total_ += egress.begin_[s + 1U] - egress.begin_[s];
             }
-            auto const transfers = best_k == 0U
-                                       ? kWalkViaStop
-                                       : static_cast<std::uint8_t>(best_k - 1U);
+            auto const transfers =
+                best_k == 0U ? kWalkViaStop
+                             : static_cast<std::uint8_t>(best_k - 1U);
             // Entries are sorted by minutes: the first one beyond the cap
             // ends this stop (exactly the entries the cap check skipped).
             for (auto j = egress.begin_[s]; j != egress.begin_[s + 1U]; ++j) {
