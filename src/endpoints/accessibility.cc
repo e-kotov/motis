@@ -677,7 +677,7 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
 
   // --- product options
   auto const journeys = prod == product::kJourneys;
-  auto const journey_tree = string(body, "journeyTree", "scan");
+  auto const journey_tree = string(body, "journeyTree", "native");
   utl::verify<net::bad_request_exception>(
       journey_tree == "scan" || journey_tree == "native",
       "journeyTree must be scan or native");

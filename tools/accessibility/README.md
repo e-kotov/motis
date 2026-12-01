@@ -172,11 +172,10 @@ Bounds and modes:
 - `--journeys` builds one itinerary per reachable (origin, destination) pair. It
   needs `--target dests`, one departure, `--reuse-state`, `--with-transfers`,
   `--with-egress-stop` and transit-only egress. The records are unchanged: the
-  arrival times come from Nigiri. The default `--journeys-tree scan` preserves
-  the batch tool's choice of legs when multiple journeys tie. The
-  `--journeys-tree native` option records the boarding stop and vehicle as
-  Nigiri searches. It avoids the second scan. It can select other legs with
-  the same duration and transfer count. Compare both selections with
+  arrival times come from Nigiri. The default `--journeys-tree native` records the boarding stop
+  and vehicle as Nigiri searches. The `--journeys-tree scan` option reconstructs
+  the legs in a second pass. Both methods use the same rule for tied arrivals.
+  Compare both selections with
   `--journeys-tree compare` and inspect `pairs_differing`. Every reachable
   destination's itinerary is then read out (access walk, rides, transfers and
   footpaths, egress walk; a direct walk is one leg) and hashed. The timing JSON

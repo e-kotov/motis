@@ -2100,7 +2100,7 @@ int cmd_route(args const& a) {
   // search recorded; scan rebuilds the itineraries by a second scan of the
   // routes after each search (the earlier method); compare runs both, keeps
   // the native journeys and counts the pairs whose itineraries differ.
-  auto const journeys_tree = a.str("journeys-tree", "scan");
+  auto const journeys_tree = a.str("journeys-tree", "native");
   if (journeys_tree != "native" && journeys_tree != "scan" &&
       journeys_tree != "compare") {
     throw std::runtime_error("--journeys-tree must be native, scan or compare");

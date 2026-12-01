@@ -6734,12 +6734,11 @@ components:
         journeyTree:
           type: string
           enum: ["scan", "native"]
-          default: "scan"
+          default: "native"
           description: |
-            Selects how to recover a journey. The default preserves the batch
-            tool's choice between equally fast trips. Native tracking uses the
-            predecessor recorded during the Nigiri search. A tied journey can
-            use different legs at the same duration and transfer count.
+            Native tracking records the boarding stop and vehicle during the
+            Nigiri search. Use scan to reconstruct the route in a second pass.
+            Both methods use the batch tool's rule for equally fast trips.
         egressRounds:
           description: |
             `transit` (default, as the one-to-many endpoint): egress only after a vehicle;
