@@ -188,9 +188,14 @@ Bounds and modes:
   the child the search started at), `R<transport>/<first day>/<route>/<board
   stop index>/<alight stop index>`, `X<location>+<min>` transfer at a location,
   `F<from>><to>+<min>` footpath, `E<stop>+<min>` egress walk, or a single
-  `D+<min>` for a direct walk. The file must differ from `--out` and
-  `--timing-json`; lines of one origin are contiguous, origins are in completion
-  order.
+  `D+<min>` for a direct walk. Lines of one origin are contiguous, origins are
+  in completion order.
+- The output files of one `route` run (`--out`, `--journeys-out`,
+  `--timing-json`, and `ttm.bin` and `accessibility.csv` under `--r5r-out`) must
+  be different files: names that resolve to one path (symbolic links followed)
+  or to one existing regular file (hard links) are refused before anything is
+  opened. A file that cannot be opened for writing stops the command at start;
+  `--timing-json` is probed then and written at the end.
 - `--reuse-state` keeps one Nigiri `raptor_state` per worker thread instead of a
   fresh one per query; every query still starts from a reset state, so outputs are
   unchanged. With a Nigiri that provides `one_to_all(tt, rtt, q, raptor_state&)` the

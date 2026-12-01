@@ -33,6 +33,7 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <pthread.h>
@@ -1297,6 +1298,58 @@ n::routing::raptor_state const& one_to_all_reuse(TT const& tt,
   return c.state_;
 }
 
+// ------------------------------------------------------- output files
+// The output files of one command must be different files. Two names are the
+// same file if they resolve to one path (symbolic links followed, dangling
+// ones too) or, for existing regular files, to one inode (hard links).
+void check_output_files(
+    std::vector<std::pair<std::string, std::string>> const& files) {
+  auto const resolve = [](std::string const& name) {
+    auto ec = std::error_code{};
+    auto p = fs::absolute(fs::path{name}, ec);
+    for (auto i = 0; i != 64 && fs::is_symlink(fs::symlink_status(p, ec));
+         ++i) {
+      auto const target = fs::read_symlink(p, ec);
+      p = target.is_absolute() ? target : p.parent_path() / target;
+    }
+    auto const c = fs::weakly_canonical(p, ec);
+    return ec ? p.lexically_normal() : c;
+  };
+  for (auto i = std::size_t{0U}; i != files.size(); ++i) {
+    if (files[i].second.empty()) {
+      continue;
+    }
+    auto const x = resolve(files[i].second);
+    for (auto j = i + 1U; j != files.size(); ++j) {
+      if (files[j].second.empty()) {
+        continue;
+      }
+      auto const y = resolve(files[j].second);
+      auto ec = std::error_code{};
+      auto const one_inode = fs::is_regular_file(x, ec) &&
+                             fs::is_regular_file(y, ec) &&
+                             fs::equivalent(x, y, ec);
+      if (x == y || (!ec && one_inode)) {
+        throw std::runtime_error(
+            fmt::format("{} and {} name the same file ({})", files[i].first,
+                        files[j].first, x.string()));
+      }
+    }
+  }
+}
+
+// Opens an output file and fails at once if that is not possible.
+void open_output(std::ofstream& f,
+                 fs::path const& path,
+                 std::ios::openmode const mode,
+                 std::string_view const option) {
+  f.open(path, mode);
+  if (!f) {
+    throw std::runtime_error(
+        fmt::format("{}: cannot open {} for writing", option, path.string()));
+  }
+}
+
 // ------------------------------------- r5r-style travel time / accessibility
 // Ports of Conveyal R5 (github.com/conveyal/r5, dev 500ce263, 2026-11-11):
 // analyst/TravelTimeReducer.java (percentiles, accessibility accumulation) and
@@ -1496,7 +1549,8 @@ struct r5r_output {
       zero_points_.push_back(decay_.reaches_zero_at(c * 60));
     }
     fs::create_directories(dir);
-    ttm_.open(dir / "ttm.bin", std::ios::binary);
+    open_output(ttm_, dir / "ttm.bin", std::ios::out | std::ios::binary,
+                "--r5r-out");
     ttm_.write("VRR5TTM1", 8);
     auto const hdr = std::array<std::uint32_t, 4>{
         1U, n_dests_, static_cast<std::uint32_t>(percentiles_.size()), n_deps_};
@@ -1505,7 +1559,7 @@ struct r5r_output {
       auto const d = static_cast<double>(pc);
       ttm_.write(reinterpret_cast<char const*>(&d), sizeof(d));
     }
-    acc_.open(dir / "accessibility.csv");
+    open_output(acc_, dir / "accessibility.csv", std::ios::out, "--r5r-out");
     acc_ << "origin,opportunity,percentile,cutoff,accessibility\n";
   }
 
@@ -2888,30 +2942,6 @@ int cmd_route(args const& a) {
         "--with-transfers, --with-egress-stop, --egress-rounds transit and a "
         "Nigiri whose one_to_all does not take a caller state");
   }
-  {
-    // The journey file must not be the stream or the timing file (by name
-    // or, for existing files, by identity).
-    auto const same_file = [](std::string const& x, std::string const& y) {
-      if (x.empty() || y.empty()) {
-        return false;
-      }
-      auto ec = std::error_code{};
-      auto const cx = fs::weakly_canonical(fs::absolute(x), ec);
-      auto const cy = fs::weakly_canonical(fs::absolute(y), ec);
-      if (!ec && cx == cy) {
-        return true;
-      }
-      ec.clear();
-      auto const eq =
-          fs::exists(x, ec) && fs::exists(y, ec) && fs::equivalent(x, y, ec);
-      return !ec && eq;
-    };
-    if (same_file(journeys_out, out_path) ||
-        same_file(journeys_out, timing_path)) {
-      throw std::runtime_error(
-          "--journeys-out must differ from --out and --timing-json");
-    }
-  }
 
   // r5r-style outputs (--r5r-out DIR): per origin, over the departures of the
   // window, percentiles of travel time to each destination (ttm.bin) and, with
@@ -2919,6 +2949,22 @@ int cmd_route(args const& a) {
   // (accessibility.csv).
   auto const r5r_dir = a.str("r5r-out", "");
   auto const emit_r5r = !r5r_dir.empty();
+  // Every output of this run, checked before any of them is opened.
+  check_output_files(
+      {{"--out", out_path},
+       {"--journeys-out", journeys_out},
+       {"--timing-json", timing_path},
+       {"--r5r-out ttm.bin",
+        emit_r5r ? (fs::path{r5r_dir} / "ttm.bin").string() : std::string{}},
+       {"--r5r-out accessibility.csv",
+        emit_r5r ? (fs::path{r5r_dir} / "accessibility.csv").string()
+                 : std::string{}}});
+  if (!timing_path.empty()) {
+    // The timing file is written last; make sure now that it can be.
+    auto probe = std::ofstream{};
+    open_output(probe, timing_path, std::ios::out | std::ios::app,
+                "--timing-json");
+  }
   if (out_path.empty() && !emit_r5r) {
     throw std::runtime_error("missing --out (or --r5r-out)");
   }
@@ -2984,7 +3030,7 @@ int cmd_route(args const& a) {
   auto const write_stream = !out_path.empty();
   auto out = std::ofstream{};
   if (write_stream) {
-    out.open(out_path, std::ios::binary);
+    open_output(out, out_path, std::ios::out | std::ios::binary, "--out");
   }
   auto h = stream_header{};
   h.n_origins_total_ = n_origins;
@@ -3005,11 +3051,8 @@ int cmd_route(args const& a) {
 
   auto jout = std::ofstream{};
   if (!journeys_out.empty()) {
-    jout.open(journeys_out, std::ios::binary);
-    if (!jout) {
-      throw std::runtime_error(
-          fmt::format("cannot open {} for writing", journeys_out));
-    }
+    open_output(jout, journeys_out, std::ios::out | std::ios::binary,
+                "--journeys-out");
     jout << "origin,dest,dep_unix_minutes,minutes,transfers,legs\n";
   }
   // Fixed before the workers start; they never ask the stream object.
@@ -3417,8 +3460,14 @@ int cmd_route(args const& a) {
                 jstats.pairs_ns_ / 1e6, jstats.emit_ns_ / 1e6)
           : std::string{});
   if (!timing_path.empty()) {
-    auto tj = std::ofstream{timing_path};
+    auto tj = std::ofstream{};
+    open_output(tj, timing_path, std::ios::out | std::ios::trunc,
+                "--timing-json");
     tj << json << '\n';
+    tj.close();
+    if (!tj) {
+      throw std::runtime_error("write failed (--timing-json)");
+    }
   }
   fmt::println(stderr, "{}", json);
   if (journeys && jstats.bad() != 0U) {
