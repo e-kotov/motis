@@ -895,8 +895,8 @@ struct file_journey_sink {
     std::size_t begin_{}, size_{};
   };
   std::uint32_t origin_{kNoStop};
-  std::string legs_;
-  std::vector<cached_legs> by_stop_;
+  std::string legs_{};
+  std::vector<cached_legs> by_stop_{};
 };
 
 // Counts and hashes without emitting.
