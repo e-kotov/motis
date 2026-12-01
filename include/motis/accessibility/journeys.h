@@ -809,8 +809,11 @@ struct file_journey_sink {
            fmt::format_string<I const&...> const csv,
            I const&... fields) {
     if (binary_) {
-      out_.push_back(tag);
-      (put_varint(out_, fields), ...);
+      char record[1U + 10U * sizeof...(fields)];
+      record[0] = tag;
+      auto* next = record + 1U;
+      ((next = put_varint(next, fields)), ...);
+      out_.append(record, static_cast<std::size_t>(next - record));
     } else {
       fmt::format_to(std::back_inserter(out_), csv, fields...);
     }
@@ -822,7 +825,7 @@ struct file_journey_sink {
               unsigned const minutes,
               unsigned const transfers) {
     put('D', "{},{},{},{},{},D+{}\n", o, d,
-                   dep_unix_minutes, minutes, transfers, minutes);
+        dep_unix_minutes, minutes, transfers, minutes);
   }
 
   void transit(journey_ctx const& jc,
@@ -833,10 +836,29 @@ struct file_journey_sink {
                unsigned const transfers,
                std::uint32_t const s,
                std::int64_t const egress) {
+    put('T', "{},{},{},{},{},", o, d, dep_unix_minutes, minutes, transfers);
+    // All destinations with this final stop use the same path up to that stop.
+    // The destination header and final walk remain specific to each row.
+    if (o != origin_) {
+      origin_ = o;
+      legs_.clear();
+      by_stop_.resize(tt_.n_locations());
+    }
+    auto& cached = by_stop_[s];
+    if (cached.origin_ == o) {
+      out_.append(legs_, cached.begin_, cached.size_);
+    } else {
+      auto const first = out_.size();
+      put_legs(jc);
+      cached = {o, legs_.size(), out_.size() - first};
+      legs_.append(out_, first, cached.size_);
+    }
+    put('E', "E{}+{}\n", s, egress);
+  }
+
+  void put_legs(journey_ctx const& jc) {
     auto const& labels = jc.labels_;
     auto const& chain = jc.chain_;
-    put('T', "{},{},{},{},{},", o, d,
-                   dep_unix_minutes, minutes, transfers);
     for (auto i = chain.size(); i-- != 0U;) {
       auto const& x = labels[chain[i]];
       auto const since = [&]() {
@@ -846,8 +868,7 @@ struct file_journey_sink {
       switch (x.kind_) {
         case jlabel::kAccess:
           put('A', "A{}>{}+{};", x.a_, x.loc_,
-                         static_cast<int>(x.time_) -
-                             static_cast<int>(jc.start_));
+              static_cast<int>(x.time_) - static_cast<int>(jc.start_));
           break;
         case jlabel::kRide:
           put('R', "R{}/{}/{}/{}/{};", x.a_, x.day_,
@@ -858,18 +879,24 @@ struct file_journey_sink {
           put('X', "X{}+{};", x.loc_, since());
           break;
         case jlabel::kFootpath:
-          put('F', "F{}>{}+{};", x.a_, x.loc_,
-                         since());
+          put('F', "F{}>{}+{};", x.a_, x.loc_, since());
           break;
         default: put('?', "?;"); break;
       }
     }
-    put('E', "E{}+{}\n", s, egress);
+
   }
 
   nigiri::timetable const& tt_;
   std::string& out_;
   bool binary_{false};
+  struct cached_legs {
+    std::uint32_t origin_{kNoStop};
+    std::size_t begin_{}, size_{};
+  };
+  std::uint32_t origin_{kNoStop};
+  std::string legs_;
+  std::vector<cached_legs> by_stop_;
 };
 
 // Counts and hashes without emitting.

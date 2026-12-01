@@ -31,20 +31,18 @@ void put_le(std::string& out, U const v) {
 // Zigzag LEB128: v -> (v << 1) ^ (v >> 63), seven bits per byte, least
 // significant first, bit 7 set on all but the last byte.
 template <typename I>
-void put_varint(std::string& out, I const input) {
+char* put_varint(char* dest, I const input) {
   static_assert(std::is_integral_v<I> && sizeof(I) <= 8U &&
                 !(std::is_unsigned_v<I> && sizeof(I) == 8U));
   auto const v = static_cast<std::int64_t>(input);
   auto u = (static_cast<std::uint64_t>(v) << 1U) ^
            static_cast<std::uint64_t>(v >> 63);
-  auto buf = std::array<char, 10>{};
-  auto n = 0U;
   while (u >= 0x80U) {
-    buf[n++] = static_cast<char>((u & 0x7FU) | 0x80U);
+    *dest++ = static_cast<char>((u & 0x7FU) | 0x80U);
     u >>= 7U;
   }
-  buf[n++] = static_cast<char>(u);
-  out.append(buf.data(), n);
+  *dest++ = static_cast<char>(u);
+  return dest;
 }
 
 inline std::string journey_file_header() {
