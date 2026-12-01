@@ -17,6 +17,7 @@
 #include "nigiri/timetable.h"
 #include "nigiri/types.h"
 
+#include "motis/accessibility/journey_format.h"
 #include "motis/accessibility/stream.h"
 
 // One full journey per reachable (origin, destination) pair of a
@@ -38,7 +39,7 @@
 // loop read, and a journey whose ride count differs from the record's transfer
 // code are counted, and any count above zero makes the run fail.
 //
-// Output goes through a Sink (see csv_journey_sink): `pairs` hashes every
+// Output goes through a Sink (see file_journey_sink): `pairs` hashes every
 // journey and, when asked to emit, calls
 //   sink.direct(origin, dest, dep_unix_minutes, minutes, transfer_code)
 //   sink.transit(journey_ctx const&, origin, dest, dep_unix_minutes, minutes,
@@ -543,13 +544,28 @@ struct journey_ctx {
 // ';': A<stop>><location>+<min>, R<transport>/<first day>/<route>/<board stop
 // index>/<alight stop index>, X<location>+<min>, F<from>><to>+<min>,
 // E<stop>+<min>, or a single D+<min> for a direct walk.
-struct csv_journey_sink {
+struct file_journey_sink {
+  // One piece of a row: the CSV text, or the tag and the same fields in the
+  // same order as varints. Every writer call site names both, so the two
+  // formats cannot disagree on a field.
+  template <typename... I>
+  void put(char const tag,
+           fmt::format_string<I const&...> const csv,
+           I const&... fields) {
+    if (binary_) {
+      out_.push_back(tag);
+      (put_varint(out_, fields), ...);
+    } else {
+      fmt::format_to(std::back_inserter(out_), csv, fields...);
+    }
+  }
+
   void direct(std::uint32_t const o,
               std::uint32_t const d,
               std::int64_t const dep_unix_minutes,
               unsigned const minutes,
               unsigned const transfers) {
-    fmt::format_to(std::back_inserter(out_), "{},{},{},{},{},D+{}\n", o, d,
+    put('D', "{},{},{},{},{},D+{}\n", o, d,
                    dep_unix_minutes, minutes, transfers, minutes);
   }
 
@@ -563,7 +579,7 @@ struct csv_journey_sink {
                std::int64_t const egress) {
     auto const& labels = jc.labels_;
     auto const& chain = jc.chain_;
-    fmt::format_to(std::back_inserter(out_), "{},{},{},{},{},", o, d,
+    put('T', "{},{},{},{},{},", o, d,
                    dep_unix_minutes, minutes, transfers);
     for (auto i = chain.size(); i-- != 0U;) {
       auto const& x = labels[chain[i]];
@@ -573,31 +589,31 @@ struct csv_journey_sink {
       };
       switch (x.kind_) {
         case jlabel::kAccess:
-          fmt::format_to(std::back_inserter(out_), "A{}>{}+{};", x.a_, x.loc_,
+          put('A', "A{}>{}+{};", x.a_, x.loc_,
                          static_cast<int>(x.time_) -
                              static_cast<int>(jc.start_));
           break;
         case jlabel::kRide:
-          fmt::format_to(
-              std::back_inserter(out_), "R{}/{}/{}/{}/{};", x.a_, x.day_,
+          put('R', "R{}/{}/{}/{}/{};", x.a_, x.day_,
               to_idx(tt_.transport_route_[nigiri::transport_idx_t{x.a_}]),
               x.board_, x.alight_);
           break;
         case jlabel::kTransfer:
-          fmt::format_to(std::back_inserter(out_), "X{}+{};", x.loc_, since());
+          put('X', "X{}+{};", x.loc_, since());
           break;
         case jlabel::kFootpath:
-          fmt::format_to(std::back_inserter(out_), "F{}>{}+{};", x.a_, x.loc_,
+          put('F', "F{}>{}+{};", x.a_, x.loc_,
                          since());
           break;
-        default: fmt::format_to(std::back_inserter(out_), "?;"); break;
+        default: put('?', "?;"); break;
       }
     }
-    fmt::format_to(std::back_inserter(out_), "E{}+{}\n", s, egress);
+    put('E', "E{}+{}\n", s, egress);
   }
 
   nigiri::timetable const& tt_;
   std::string& out_;
+  bool binary_{false};
 };
 
 // Counts and hashes without emitting.

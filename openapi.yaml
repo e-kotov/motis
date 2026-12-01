@@ -3904,9 +3904,11 @@ paths:
         r5r-style travel time percentiles over the departures, cumulative or
         decayed accessibility, or one itinerary per reachable pair.
         `format=binary` returns `application/octet-stream`: the matrix as an
-        unchanged VRTTMATX version-1 stream and the percentiles as a VRR5TTM1
-        file (see tools/accessibility/README.md); `format=csv` returns journeys
-        as `text/csv` lines of the offline tool.
+        unchanged VRTTMATX version-1 stream, the percentiles as a VRR5TTM1
+        file, or the journeys as a VRJOURNY file. Decode that file with
+        `motis-accessibility journeys-decode`. The CSV journey response uses
+        the same rows as the offline command. This endpoint uses the static
+        timetable loaded by the server.
       operationId: accessibilityPost
       requestBody:
         required: true

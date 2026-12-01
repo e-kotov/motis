@@ -22,6 +22,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <numbers>
 #include <optional>
@@ -1548,6 +1549,231 @@ int cmd_stream_decode(args const& a) {
   return 0;
 }
 
+// `journeys-decode --in J.bin --out J.csv`: writes the CSV that
+// --journeys-format csv writes for the rows of a binary journey file (README
+// "Journey file format"), in file order. The whole input is checked: header,
+// tags, row structure, varints and the end record with its row and byte
+// counts, which must be the last bytes of the file. The CSV goes to a new,
+// uniquely named OUT.partial-XXXXXX (created exclusively) that is renamed to
+// OUT only after the whole input decoded and removed on any error.
+int cmd_journeys_decode(args const& a) {
+  auto const in_path = fs::path{a.str("in")};
+  auto const out_path = fs::path{a.str("out")};
+  a.check_all_used();
+  auto const in = std::unique_ptr<std::FILE, decltype(&std::fclose)>{
+      std::fopen(in_path.c_str(), "rb"), &std::fclose};
+  if (in == nullptr) {
+    throw std::runtime_error(fmt::format("cannot open {}", in_path.string()));
+  }
+  if (fs::exists(out_path) && fs::equivalent(in_path, out_path)) {
+    throw std::runtime_error(fmt::format(
+        "journeys-decode: {} is the input file", out_path.string()));
+  }
+
+  auto buf = std::vector<unsigned char>(std::size_t{1U} << 20U);
+  auto pos = std::size_t{0U};
+  auto end = std::size_t{0U};
+  auto offset = std::uint64_t{0U};  // bytes consumed
+  auto const get = [&]() -> int {
+    if (pos == end) {
+      end = std::fread(buf.data(), 1U, buf.size(), in.get());
+      pos = 0U;
+      if (end == 0U) {
+        if (std::ferror(in.get()) != 0) {
+          throw std::runtime_error(
+              fmt::format("cannot read {}", in_path.string()));
+        }
+        return -1;
+      }
+    }
+    ++offset;
+    return buf[pos++];
+  };
+  auto const fail = [&](std::uint64_t const at, std::string_view const what) {
+    throw std::runtime_error(fmt::format(
+        "{}: not a valid journey file: {} at byte {}", in_path.string(), what,
+        at));
+  };
+  auto const fixed = [&](std::size_t const n, std::string_view const what) {
+    auto v = std::uint64_t{0U};
+    for (auto i = 0U; i != n; ++i) {
+      auto const c = get();
+      if (c < 0) {
+        fail(offset, fmt::format("file ends inside the {}", what));
+      }
+      v |= static_cast<std::uint64_t>(c) << (8U * i);
+    }
+    return v;
+  };
+  auto const varint = [&]() {
+    auto const at = offset;
+    auto u = std::uint64_t{0U};
+    for (auto i = 0U;; ++i) {
+      auto const c = get();
+      if (c < 0) {
+        fail(at, "file ends inside a record");
+      }
+      if (i == 9U && c > 1) {
+        fail(at, "integer longer than 64 bits");
+      }
+      u |= static_cast<std::uint64_t>(c & 0x7F) << (7U * i);
+      if ((c & 0x80) == 0) {
+        if (c == 0 && i != 0U) {
+          fail(at, "overlong integer encoding");
+        }
+        break;
+      }
+    }
+    return static_cast<std::int64_t>(u >> 1U) ^
+           -static_cast<std::int64_t>(u & 1U);
+  };
+
+  auto magic = std::string{};
+  for (auto i = 0U; i != macc::kJourneyMagic.size(); ++i) {
+    auto const c = get();
+    if (c < 0) {
+      fail(offset, "file ends inside the header");
+    }
+    magic.push_back(static_cast<char>(c));
+  }
+  if (magic != macc::kJourneyMagic) {
+    fail(0U, fmt::format("magic is not {}", macc::kJourneyMagic));
+  }
+  if (auto const version = fixed(4U, "header"); version != macc::kJourneyVersion) {
+    fail(8U, fmt::format("version {} (this tool reads {})", version,
+                         macc::kJourneyVersion));
+  }
+  if (fixed(4U, "header") != 0U) {
+    fail(12U, "reserved header field is not 0");
+  }
+
+  auto tmpl = out_path.string() + ".partial-XXXXXX";
+  auto const fd = ::mkstemp(tmpl.data());
+  if (fd < 0) {
+    throw std::runtime_error(
+        fmt::format("cannot create a temporary file next to {}",
+                    out_path.string()));
+  }
+  struct partial_file {
+    ~partial_file() {
+      if (f_ != nullptr) {
+        std::fclose(f_);
+      }
+      if (!done_) {
+        auto ec = std::error_code{};
+        fs::remove(path_, ec);
+      }
+    }
+    fs::path path_;
+    std::FILE* f_{nullptr};
+    bool done_{false};
+  } partial{fs::path{tmpl}};
+  partial.f_ = ::fdopen(fd, "wb");
+  if (partial.f_ == nullptr) {
+    ::close(fd);
+    throw std::runtime_error(fmt::format("cannot open {}", tmpl));
+  }
+  auto csv = std::string{macc::kJourneyCsvHeader};
+  auto const flush = [&]() {
+    if (std::fwrite(csv.data(), 1U, csv.size(), partial.f_) != csv.size()) {
+      throw std::runtime_error("write failed");
+    }
+    csv.clear();
+  };
+
+  auto v = std::array<std::int64_t, 6>{};
+  auto const read = [&](std::size_t const n) {
+    for (auto i = 0U; i != n; ++i) {
+      v[i] = varint();
+    }
+  };
+  auto const out = std::back_inserter(csv);
+  auto rows = std::uint64_t{0U};
+  auto in_row = false;
+  while (true) {
+    auto const at = offset;
+    auto const tag = get();
+    if (tag < 0) {
+      fail(at, in_row ? "file ends inside a row"
+                      : "no end record (file cut or writer did not finish)");
+    }
+    // D, T and the end record come between rows; legs and E inside one.
+    if (std::string_view{"DTARXF?EZ"}.find(static_cast<char>(tag)) ==
+        std::string_view::npos) {
+      fail(at, fmt::format("unknown tag {}", tag));
+    }
+    if ((tag == 'D' || tag == 'T' || tag == macc::kJourneyEnd) == in_row) {
+      fail(at, fmt::format("'{}' {} a row", static_cast<char>(tag),
+                           in_row ? "inside" : "outside"));
+    }
+    switch (tag) {
+      case 'D':
+        read(6U);
+        fmt::format_to(out, "{},{},{},{},{},D+{}\n", v[0], v[1], v[2], v[3],
+                       v[4], v[5]);
+        ++rows;
+        break;
+      case 'T':
+        read(5U);
+        fmt::format_to(out, "{},{},{},{},{},", v[0], v[1], v[2], v[3], v[4]);
+        ++rows;
+        in_row = true;
+        break;
+      case 'A':
+        read(3U);
+        fmt::format_to(out, "A{}>{}+{};", v[0], v[1], v[2]);
+        break;
+      case 'R':
+        read(5U);
+        fmt::format_to(out, "R{}/{}/{}/{}/{};", v[0], v[1], v[2], v[3], v[4]);
+        break;
+      case 'X':
+        read(2U);
+        fmt::format_to(out, "X{}+{};", v[0], v[1]);
+        break;
+      case 'F':
+        read(3U);
+        fmt::format_to(out, "F{}>{}+{};", v[0], v[1], v[2]);
+        break;
+      case '?': csv.append("?;"); break;
+      case 'E':
+        read(2U);
+        fmt::format_to(out, "E{}+{}\n", v[0], v[1]);
+        in_row = false;
+        break;
+      case macc::kJourneyEnd: {
+        auto const n_rows = fixed(8U, "end record");
+        auto const n_bytes = fixed(8U, "end record");
+        if (n_rows != rows) {
+          fail(at, fmt::format("end record counts {} rows, file has {}",
+                               n_rows, rows));
+        }
+        if (n_bytes != at - macc::kJourneyHeaderBytes) {
+          fail(at, fmt::format("end record counts {} bytes, file has {}",
+                               n_bytes, at - macc::kJourneyHeaderBytes));
+        }
+        if (get() >= 0) {
+          fail(offset - 1U, "bytes after the end record");
+        }
+        flush();
+        auto const f = partial.f_;
+        partial.f_ = nullptr;
+        if (std::fclose(f) != 0) {
+          throw std::runtime_error("write failed");
+        }
+        fs::rename(partial.path_, out_path);
+        partial.done_ = true;
+        fmt::println(stderr, "decoded {} journey rows", rows);
+        return 0;
+      }
+      default: fail(at, fmt::format("unknown tag {}", tag));
+    }
+    if (csv.size() >= std::size_t{1U} << 20U) {
+      flush();
+    }
+  }
+}
+
 // ---------------------------------------------------------------- route
 // --egress-stats: work counters of the destination egress loop and the
 // occupancy of the finished rows (one row = one departure of one origin).
@@ -1859,6 +2085,14 @@ int cmd_route(args const& a) {
   // hashed. --journeys-out FILE also writes them as CSV lines for the origins
   // whose index is a multiple of --journeys-every (default 1: all).
   auto const journeys_out = a.str("journeys-out", "");
+  auto const journeys_format = a.str("journeys-format", "csv");
+  if (journeys_format != "csv" && journeys_format != "binary") {
+    throw std::runtime_error("--journeys-format must be csv|binary");
+  }
+  if (a.has("journeys-format") && journeys_out.empty()) {
+    throw std::runtime_error("--journeys-format needs --journeys-out");
+  }
+  auto const binary_journeys = journeys_format == "binary";
   auto const journeys = a.has("journeys") || !journeys_out.empty();
   auto const journeys_every =
       static_cast<std::uint32_t>(a.checked("journeys-every", 1, 1, kMaxPoints));
@@ -1981,11 +2215,12 @@ int cmd_route(args const& a) {
   if (!journeys_out.empty()) {
     open_output(jout, journeys_out, std::ios::out | std::ios::binary,
                 "--journeys-out");
-    jout << "origin,dest,dep_unix_minutes,minutes,transfers,legs\n";
+    jout << (binary_journeys ? macc::journey_file_header() : std::string{macc::kJourneyCsvHeader});
   }
   // Fixed before the workers start; they never ask the stream object.
   auto const emit_journeys = !journeys_out.empty();
   auto jout_mutex = std::mutex{};
+  auto jout_bytes = std::uint64_t{0U};
   auto jstats = journey_stats{};
 
   auto write_mutex = std::mutex{};
@@ -2045,7 +2280,7 @@ int cmd_route(args const& a) {
     auto enc = std::vector<char>{};
     auto my_bitmap_records = std::uint64_t{0U};
     auto jcsv = std::string{};
-    auto jsink = macc::csv_journey_sink{.tt_ = tt, .out_ = jcsv};
+    auto jsink = macc::file_journey_sink{.tt_ = tt, .out_ = jcsv, .binary_ = binary_journeys};
     auto starts = std::vector<n::routing::offset>{};
     auto const ns_between = [](auto const from, auto const to) {
       return static_cast<std::uint64_t>(
@@ -2083,6 +2318,7 @@ int cmd_route(args const& a) {
         if (emit) {
           auto const lock = std::lock_guard{jout_mutex};
           jout.write(jcsv.data(), static_cast<std::streamsize>(jcsv.size()));
+          jout_bytes += jcsv.size();
           jc.st_.emit_ns_ += ns_between(te, clock_t_::now());
         }
       }
@@ -2179,6 +2415,9 @@ int cmd_route(args const& a) {
     r5r->close();
   }
   if (emit_journeys) {
+    if (binary_journeys) {
+      jout << macc::journey_file_end(jstats.emitted_, jout_bytes);
+    }
     jout.close();
     if (!jout) {
       throw std::runtime_error("write failed (--journeys-out)");
@@ -2220,7 +2459,7 @@ int cmd_route(args const& a) {
           ? fmt::format(
                 ",\"journeys\":{{\"origins_searched\":{},\"labels\":{},"
                 "\"journeys\":{},\"direct_walks\":{},\"legs\":{},"
-                "\"rides\":{},\"emitted\":{},\"every\":{},"
+                "\"rides\":{},\"emitted\":{},\"every\":{},\"format\":\"{}\","
                 "\"digest\":{{\"sum\":\"{:016x}\",\"xor\":\"{:016x}\"}},"
                 "\"invalid\":{},\"bad_walk_parent\":{},\"bad_egress_stop\":{},"
                 "\"bad_pair\":{},\"bad_rides\":{},\"bad_ride_arrival\":{},"
@@ -2228,7 +2467,7 @@ int cmd_route(args const& a) {
                 "\"pairs_thread_ms\":{:.3f},\"emit_thread_ms\":{:.3f}}}",
                 jstats.origins_, jstats.labels_, jstats.journeys_,
                 jstats.direct_, jstats.legs_, jstats.rides_, jstats.emitted_,
-                journeys_every, jstats.sum_, jstats.xor_, jstats.bad(),
+                journeys_every, journeys_format, jstats.sum_, jstats.xor_, jstats.bad(),
                 jstats.bad_walk_parent_, jstats.bad_base_, jstats.bad_pair_,
                 jstats.bad_rides_, jstats.bad_ride_arrival_,
                 jstats.tree_ns_ / 1e6, jstats.pairs_ns_ / 1e6,
@@ -2280,6 +2519,8 @@ int main(int ac, char** av) {
       return cmd_r5r_reduce(a);
     } else if (cmd == "r5r-selftest") {
       return cmd_r5r_selftest(a);
+    } else if (cmd == "journeys-decode") {
+      return cmd_journeys_decode(a);
     } else if (cmd == "stream-decode") {
       return cmd_stream_decode(a);
     }

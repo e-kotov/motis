@@ -578,11 +578,11 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   utl::verify<net::bad_request_exception>(
       format == "json" ||
           (format == "binary" &&
-           (prod == product::kMatrix || prod == product::kPercentiles)) ||
+           (prod == product::kMatrix || prod == product::kPercentiles || prod == product::kJourneys)) ||
           (format == "csv" &&
            (prod == product::kJourneys || prod == product::kAccessibility)),
       "format {} is not available for product {} (json: all; binary: matrix, "
-      "percentiles; csv: accessibility, journeys)",
+      "percentiles, journeys; csv: accessibility, journeys)",
       format, product_str);
 
   // --- origins
@@ -804,6 +804,8 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
     }
   } else if (csv && prod == product::kAccessibility) {
     out += "origin,opportunity,percentile,cutoff,accessibility\n";
+  } else if (binary && prod == product::kJourneys) {
+    out = acc::journey_file_header();
   } else if (csv && prod == product::kJourneys) {
     out += "origin,dest,dep_unix_minutes,minutes,transfers,legs\n";
   } else if (!binary && !csv) {
@@ -842,7 +844,7 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
     auto direct_min = std::vector<std::uint16_t>{};
     auto ttm = std::vector<std::uint16_t>{};
     auto accv = std::vector<double>{};
-    auto csv_sink = acc::csv_journey_sink{.tt_ = tt, .out_ = out};
+    auto file_sink = acc::file_journey_sink{.tt_ = tt, .out_ = out, .binary_ = binary};
     auto json_sink = json_journey_sink{.tt_ = tt, .tags_ = *tags_, .out_ = out};
     auto first_row = true;
     auto const row_sep = [&]() {
@@ -981,9 +983,9 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
           break;
         }
         case product::kJourneys:
-          if (csv) {
+          if (csv || binary) {
             w.jc_.pairs(o, dep_start, tt_buf, w.tr_buf_.data(),
-                        w.via_buf_.data(), n_dests, true, csv_sink);
+                        w.via_buf_.data(), n_dests, true, file_sink);
           } else {
             w.jc_.pairs(o, dep_start, tt_buf, w.tr_buf_.data(),
                         w.via_buf_.data(), n_dests, true, json_sink);
@@ -999,6 +1001,9 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
     run(std::uint8_t{});
   }
 
+  if (binary && journeys) {
+    out += acc::journey_file_end(jstats.emitted_, out.size() - acc::kJourneyHeaderBytes);
+  }
   if (journeys) {
     utl::verify(jstats.bad() == 0U,
                 "journey rebuild disagrees with the search ({} cases: walk "
