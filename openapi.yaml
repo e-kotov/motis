@@ -3918,11 +3918,20 @@ paths:
               $ref: "#/components/schemas/AccessibilityParams"
       responses:
         "200":
-          description: the requested product (JSON form)
+          description: the requested product in the selected format
           content:
             application/json:
               schema:
                 $ref: "#/components/schemas/AccessibilityResponse"
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+                description: VRTTMATX matrix, VRR5TTM1 percentiles, or VRJOURNY journeys.
+            text/csv:
+              schema:
+                type: string
+                description: Accessibility totals or journey rows.
         "400":
           description: Bad Request
           content:
