@@ -28,6 +28,7 @@ motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A
                                [--origin-from I --origin-to J | --origin-list I,J,..] [--with-transfers] [--with-egress-stop] \
                                [--threads T] [--pin-threads] [--reuse-state] [--range] [--discard] [--out stream.bin] [--timing-json t.json] \
                                [--egress-stats] [--row-digest] [--stream-encoding dense|sparse] \
+                               [--journeys] [--journeys-out J.csv [--journeys-every N]] \
                                [--r5r-out DIR [--percentiles P,..] [--opportunities cells.csv --opportunity-columns C,.. \
                                 --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD]]]
 ```
@@ -164,6 +165,32 @@ Bounds and modes:
   writing the stream.
 - `row_init_thread_ms` in the timing JSON is the time spent resetting the row
   buffers, summed over threads.
+- `--journeys` builds one itinerary per reachable (origin, destination) pair. It
+  needs `--target dests`, one departure, `--reuse-state`, `--with-transfers`,
+  `--with-egress-stop` and transit-only egress. The records are unchanged: the
+  arrival times are those of the Nigiri search. After each search the tool walks
+  the rounds again, boards with Nigiri's rule and records the transport and
+  boarding stop behind every arrival; a round time reached on foot is attached
+  to the ride arrival of the same round that explains it. Every reachable
+  destination's itinerary is then read out (access walk, rides, transfers and
+  footpaths, egress walk; a direct walk is one leg) and hashed. The timing JSON
+  gets a `journeys` object: `journeys`, `direct_walks`, `legs`, `rides`, an
+  order-independent `digest`, the thread times `tree_thread_ms`,
+  `pairs_thread_ms` and `emit_thread_ms`, and `invalid`. `invalid` counts
+  boardings without a labelled round time, egress stops whose rebuilt arrival
+  or round differs from the value the egress loop read, and itineraries whose
+  ride count differs from the record's transfer code. If it is not zero the
+  command exits with status 3.
+- `--journeys-out J.csv` (implies `--journeys`) writes the itineraries of the
+  origins whose index is a multiple of `--journeys-every` (default 1) as lines
+  `origin,dest,dep_unix_minutes,minutes,transfers,legs`. `legs` are separated
+  by `;`: `A<stop>><location>+<min>` access walk (the location is the stop or
+  the child the search started at), `R<transport>/<first day>/<route>/<board
+  stop index>/<alight stop index>`, `X<location>+<min>` transfer at a location,
+  `F<from>><to>+<min>` footpath, `E<stop>+<min>` egress walk, or a single
+  `D+<min>` for a direct walk. The file must differ from `--out` and
+  `--timing-json`; lines of one origin are contiguous, origins are in completion
+  order.
 - `--reuse-state` keeps one Nigiri `raptor_state` per worker thread instead of a
   fresh one per query; every query still starts from a reset state, so outputs are
   unchanged. With a Nigiri that provides `one_to_all(tt, rtt, q, raptor_state&)` the

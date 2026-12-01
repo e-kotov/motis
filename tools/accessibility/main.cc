@@ -3012,6 +3012,8 @@ int cmd_route(args const& a) {
     }
     jout << "origin,dest,dep_unix_minutes,minutes,transfers,legs\n";
   }
+  // Fixed before the workers start; they never ask the stream object.
+  auto const emit_journeys = !journeys_out.empty();
   auto jout_mutex = std::mutex{};
   auto jstats = journey_stats{};
 
@@ -3258,7 +3260,7 @@ int cmd_route(args const& a) {
       }
       if (journeys) {
         auto const tp = clock_t_::now();
-        auto const emit = jout.is_open() && o % journeys_every == 0U;
+        auto const emit = emit_journeys && o % journeys_every == 0U;
         jc.csv_.clear();
         jc.pairs(tt, o, dep_start, tt_buf.data(), tr_buf.data(), via_buf.data(),
                  n_dests, emit);
@@ -3360,7 +3362,7 @@ int cmd_route(args const& a) {
   if (emit_r5r) {
     r5r->close();
   }
-  if (jout.is_open()) {
+  if (emit_journeys) {
     jout.close();
     if (!jout) {
       throw std::runtime_error("write failed (--journeys-out)");
