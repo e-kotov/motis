@@ -1140,6 +1140,11 @@ struct journey_output {
 
   ~journey_output() {
     std::error_code ec;
+    // Close before removing: an open file that is unlinked can stay behind
+    // as a hidden file on network file systems and keep the directory.
+    if (stream_.is_open()) {
+      stream_.close();
+    }
     if (!directory_.empty()) {
       fs::remove(pending_, ec);
       fs::remove(directory_, ec);

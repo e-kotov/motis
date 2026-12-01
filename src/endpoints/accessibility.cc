@@ -176,6 +176,8 @@ struct opportunity_data {
   std::vector<std::vector<double>> values_;
 };
 
+std::string quote(std::string_view);
+
 std::optional<opportunity_data> opportunities(json::object const& o,
                                               std::size_t const n_dests) {
   auto const* v = o.if_contains("opportunities");
@@ -193,6 +195,13 @@ std::optional<opportunity_data> opportunities(json::object const& o,
     utl::verify<net::bad_request_exception>(
         !name.empty() && seen.insert(name).second,
         "opportunity names must be non-empty and unique");
+    // Names are column values of the CSV accessibility product, written
+    // unquoted as in the offline tool's accessibility.csv.
+    utl::verify<net::bad_request_exception>(
+        name.find_first_of(",\"\r\n") == std::string::npos,
+        "opportunity name {} must not contain a comma, a double quote or a "
+        "line break",
+        quote(name));
     auto values = numbers(x.as_object(), "values");
     utl::verify<net::bad_request_exception>(
         values.size() == n_dests,
@@ -236,6 +245,39 @@ void set_json(std::string& out, acc::destination_set const& s) {
   }
   fmt::format_to(std::back_inserter(out), R"(],"bytes":{},"prepareMs":{:.3f})",
                  s.bytes(), s.prepare_ms_);
+}
+
+// Walking connectors of many points with the request deadline checked
+// between chunks of kDeadlineChunk points: a request stops at most one chunk
+// of walking searches after its deadline. Same result as one
+// compute_connectors call (each point is computed on its own).
+constexpr auto kDeadlineChunk = std::size_t{64U};
+
+std::vector<std::vector<acc::point_connector>> connectors_before(
+    routing const& r,
+    std::span<place_t const> points,
+    osr::direction const dir,
+    std::chrono::seconds const max,
+    double const max_matching_distance,
+    osr_parameters const& params,
+    acc::clock_t_::time_point const deadline,
+    unsigned const max_request_seconds,
+    std::string_view const what) {
+  auto out = std::vector<std::vector<acc::point_connector>>{};
+  out.reserve(points.size());
+  for (auto i = std::size_t{0U}; i < points.size(); i += kDeadlineChunk) {
+    utl::verify<net::too_many_exception>(
+        acc::clock_t_::now() < deadline,
+        "the request ran longer than {} s while computing {} ({} of {} "
+        "points done); send fewer points per request "
+        "(accessibility.max_request_seconds in config.yml)",
+        max_request_seconds, what, i, points.size());
+    auto part = acc::compute_connectors(
+        r, points.subspan(i, std::min(kDeadlineChunk, points.size() - i)), dir,
+        max, max_matching_distance, params, 1U);
+    std::move(begin(part), end(part), std::back_inserter(out));
+  }
+  return out;
 }
 
 // At most `max` accessibility requests at a time.
@@ -481,10 +523,13 @@ net::reply accessibility_ep::prepare(net::route_request const& req) const {
   for (auto const& c : set->coords_) {
     places.emplace_back(osr::location{c, osr::kNoLevel});
   }
-  auto const conn = acc::compute_connectors(
+  // Stops with 422 before anything is stored if the deadline passes.
+  auto const conn = connectors_before(
       routing_, places, osr::direction::kBackward,
       std::chrono::seconds{set->max_post_transit_seconds_},
-      set->max_matching_distance_, walk_params(set->pedestrian_speed_), 1U);
+      set->max_matching_distance_, walk_params(set->pedestrian_speed_),
+      t0 + std::chrono::seconds{lim.max_request_seconds_},
+      lim.max_request_seconds_, "egress walks of the destination set");
   // Points in order, per point locations ascending: the order a connector
   // file of `motis-accessibility connectors` has.
   auto list = std::vector<acc::connector>{};
@@ -752,9 +797,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   for (auto const& c : origins) {
     origin_places.emplace_back(osr::location{c, osr::kNoLevel});
   }
-  auto const access = acc::compute_connectors(
+  auto const access = connectors_before(
       routing_, origin_places, osr::direction::kForward,
-      std::chrono::seconds{max_pre}, set->max_matching_distance_, params, 1U);
+      std::chrono::seconds{max_pre}, set->max_matching_distance_, params,
+      deadline, lim.max_request_seconds_, "access walks of the origins");
   // A direct walk of at most max_direct seconds cannot cover more than
   // speed * max_direct meters between the matched points; each point lies
   // within the matching distance of its match.
@@ -1024,9 +1070,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
     utl::verify(jstats.bad() == 0U,
                 "journey rebuild disagrees with the search ({} cases: walk "
                 "parent {}, egress stop {}, pair {}, rides {}, ride arrival "
-                "{}); no journeys returned",
+                "{}, native chain {}); no journeys returned",
                 jstats.bad(), jstats.bad_walk_parent_, jstats.bad_base_,
-                jstats.bad_pair_, jstats.bad_rides_, jstats.bad_ride_arrival_);
+                jstats.bad_pair_, jstats.bad_rides_, jstats.bad_ride_arrival_,
+                jstats.bad_chain_);
   }
   if (!binary && !csv) {
     out += "]";

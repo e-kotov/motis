@@ -368,13 +368,30 @@ optional `accessibility:` section of `config.yml` (defaults in parentheses):
 `max_matrix_cells` (20000000 origins × destinations × departures),
 `max_journeys` (200000 pairs), `max_departures` (240), `max_destination_sets`
 (16), `max_stored_destinations` (2000000), `max_concurrent` (0: `n_threads − 1`,
-at least 1), `max_request_seconds` (240: a longer request fails with 422 and frees
-its slot, before the web server's 5-minute connection timeout) and
+at least 1), `max_request_seconds` (240, at least 1: a longer request fails with
+422 and frees its slot, before the web server's 5-minute connection timeout) and
 `max_request_megabytes` (64: the request body limit of the whole server when these
 endpoints are available, instead of the web server's 1 MiB default; a set of
 200,000 destinations is a body of about 7 MiB). `maxTravelTime` is limited by `limits.onetoall_max_travel_minutes`
 and 1440, walking times by the `street_routing_*` limits, the matching distance by
-`max_max_matching_distance`.
+`max_max_matching_distance`. `max_destination_sets`, `max_stored_destinations` and
+`max_request_seconds` must be at least 1; the server refuses to start otherwise.
+
+The deadline `max_request_seconds` counts from the start of a request and covers
+every phase. The walking phases (egress walks while preparing a set, access walks
+of the origins) check it before each block of 64 points, the routing phase before
+each origin, so a request ends at most 64 walking searches or one origin's search
+and direct walks after its deadline. A preparation stopped by the deadline stores
+nothing.
+
+Opportunity names must be non-empty, unique and free of commas, double quotes and
+line breaks (400 otherwise): they are written unquoted into the CSV accessibility
+product, as in `accessibility.csv` of the offline tool.
+
+Memory: each server worker thread keeps one work area per travel-time cell width
+(8-bit for `maxTravelTime` up to 253, 16-bit above) for its lifetime, each with a
+Nigiri search state and a journey context. Label sharing in the journey context
+adds about 256 bytes per timetable location (`2 × (kMaxTransfers + 2) × 8`).
 
 ## Stream format (`VRTTMATX`, version 1, little-endian)
 

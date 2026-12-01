@@ -3878,7 +3878,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "422":
-          description: a size limit was exceeded
+          description: |
+            a size limit was exceeded, or the request ran longer than the server
+            config variable `accessibility.max_request_seconds` (checked before
+            each block of 64 walking searches and before each origin's search;
+            a stopped preparation stores nothing)
           content:
             application/json:
               schema:
@@ -3945,7 +3949,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "422":
-          description: a size limit was exceeded
+          description: |
+            a size limit was exceeded, or the request ran longer than the server
+            config variable `accessibility.max_request_seconds` (checked before
+            each block of 64 walking searches and before each origin's search;
+            a stopped preparation stores nothing)
           content:
             application/json:
               schema:
@@ -6568,6 +6576,9 @@ components:
         - values
       properties:
         name:
+          description: |
+            non-empty and unique; no commas, double quotes or line breaks
+            (the name is written unquoted into the CSV accessibility product)
           type: string
         values:
           description: finite, non-negative; same length and order as the destinations

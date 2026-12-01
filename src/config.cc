@@ -161,6 +161,13 @@ void config::verify() const {
               "server.gpu_states must be >= 1");
   utl::verify(!gbfs_ || gbfs_->cache_size_ >= 1U,
               "gbfs.cache_size must be >= 1");
+  utl::verify(!accessibility_ || accessibility_->max_destination_sets_ >= 1U,
+              "accessibility.max_destination_sets must be >= 1");
+  utl::verify(
+      !accessibility_ || accessibility_->max_stored_destinations_ >= 1U,
+      "accessibility.max_stored_destinations must be >= 1");
+  utl::verify(!accessibility_ || accessibility_->max_request_seconds_ >= 1U,
+              "accessibility.max_request_seconds must be >= 1");
 
   if (timetable_) {
     utl::verify(!timetable_->route_shapes_.has_value() ||
