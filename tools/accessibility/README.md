@@ -1,9 +1,12 @@
 # Offline many-origin accessibility batch
 
-Two tools:
+Two tools and a server endpoint:
 
 - `motis-accessibility` (C++): a CMake target in this repository, linked against
   `motislib`. It reads the stock timetable data directory written by `motis import`.
+- `motis server` answers the same calculation for prepared destination sets
+  (`/api/experimental/destination-sets`, `/api/experimental/accessibility`; see
+  "Shared library and server endpoints" below).
 - `vr-access` (Rust, `tools/accessibility/rust`): writes the inputs, reduces and
   compares the outputs, gates their validity, and runs an independent oracle.
 
@@ -284,6 +287,71 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
   `--data`, that `route` rejects connector minutes above 1440.
 - **Reference check:** `r5r_reference.py --stream S.bin --r5r-dir DIR ...` recomputes
   both files from a raw `--out` stream of the same run, using only the standard library.
+
+## Shared library and server endpoints
+
+The calculation of `route` lives in `motislib` so that the CLI and `motis server`
+run the same code:
+
+| Header | Content |
+|---|---|
+| `include/motis/accessibility/connectors.h` | `csr`, `compute_connectors` (stock `get_offsets`, fastest per stop), `compute_direct` (stock `one_to_many_direct`, `ceil(s / 60)`) |
+| `include/motis/accessibility/search.h` | `reuse_ctx`, `one_to_all_reuse`, Range-RAPTOR helpers, `search_settings`, `route_origin` (search, egress loop, direct walk, journey tree) |
+| `include/motis/accessibility/r5r.h` | `r5::decay`, `percentile_index`, `r5r_reducer` (percentiles and accessibility of one origin, no IO) |
+| `include/motis/accessibility/journeys.h` | `journey_ctx` (tree rebuild, `pairs`), `csv_journey_sink` (the `--journeys-out` lines) |
+| `include/motis/accessibility/stream.h` | cell codes and the `VRTTMATX` header |
+| `include/motis/accessibility/destination_store.h` | prepared destination sets and their LRU store |
+
+`motis-accessibility` keeps argument parsing, file formats and timing; its outputs
+are unchanged.
+
+### `POST /api/experimental/destination-sets`
+
+Prepares an ordered destination set once: `{lat: [...], lon: [...], pedestrianSpeed,
+maxMatchingDistance, maxPostTransitTime, opportunities: [{name, values}]}`. The
+server computes every destination's egress walks (as `connectors --dir backward`)
+and keeps them in memory. The response holds a deterministic `id` (a hash of the
+destinations, their order, the *effective* walking settings after the server's
+limits, the weights and the timetable size), counts, the memory held and `reused`
+(an identical set was already stored; contents are compared, not only the hash).
+`GET` on the same path lists the stored sets and the store limits. Sets are
+evicted least recently used first; a restart forgets them. Preparing the same
+input again gives the same id.
+
+### `POST /api/experimental/accessibility`
+
+`{destinationSet, lat: [...], lon: [...], time, departures, departureStep, range,
+maxTravelTime, maxTransfers, maxPreTransitTime, maxDirectTime, egressRounds,
+product, format, ...}`. Access walks use the set's walking settings. The search is
+`route --target dests --reuse-state` with the semantics described above; direct
+walks are computed for every destination within `maxDirectTime × pedestrianSpeed
++ 2 × maxMatchingDistance` straight-line distance (a bound no walk of that duration
+can exceed), so no direct walk is lost.
+
+| `product` | `format=json` | `format=binary` / `csv` |
+|---|---|---|
+| `matrix` | rows per origin and departure: `travelTime[]` (null: unreachable), optional `transfers[]`, `egressStop[]` | binary: a `VRTTMATX` version-1 stream as `route --out` writes it |
+| `percentiles` | `travelTime[destination][percentile]` per origin | binary: the `ttm.bin` of `--r5r-out` |
+| `accessibility` | rows `{origin, opportunity, percentile, cutoff, accessibility}` | csv: the `accessibility.csv` of `--r5r-out` |
+| `journeys` | journeys with legs (stop index, id and name; unix minutes; MOTIS trip id; route name) and `stats` with the journey digest | csv: the `--journeys-out` lines |
+
+Journeys need one departure, no range and `egressRounds=transit`; if the rebuilt
+journeys disagree with the search the request fails with 500. The journey digest is
+also sent as the `X-Motis-Journey-Digest` header.
+
+Status codes: 400 invalid request, 404 unknown destination set (prepare it again),
+422 a limit exceeded (the message names the config key), 429 too many concurrent
+accessibility requests (`Retry-After: 1`).
+
+Each request runs on the server thread that serves it. Limits are set in an
+optional `accessibility:` section of `config.yml` (defaults in parentheses):
+`max_origins` (1000 per request), `max_destinations` (200000 per set),
+`max_matrix_cells` (20000000 origins × destinations × departures),
+`max_journeys` (200000 pairs), `max_departures` (240), `max_destination_sets`
+(16), `max_stored_destinations` (2000000), `max_concurrent` (0: `n_threads − 1`,
+at least 1). `maxTravelTime` is limited by `limits.onetoall_max_travel_minutes`
+and 1440, walking times by the `street_routing_*` limits, the matching distance by
+`max_max_matching_distance`.
 
 ## Stream format (`VRTTMATX`, version 1, little-endian)
 
