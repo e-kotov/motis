@@ -2692,8 +2692,12 @@ int cmd_route(args const& a) {
           arr_buf.assign(kArrRows * tt.n_locations(),
                          n::kInvalidDelta<n::direction::kForward>);
         }
+        // Without a start stop no search ran: no arrivals (the state still
+        // holds this worker's previous search).
         for_each_finished_arrival(
-            w.rctx_.state_, w.rctx_.worst_,
+            w.rctx_.state_,
+            starts.empty() ? std::numeric_limits<n::delta_t>::min()
+                           : w.rctx_.worst_,
             [&](unsigned const k, unsigned const loc, n::delta_t const v) {
               ++count;
               mix(k, 1U);
