@@ -1669,6 +1669,16 @@ std::vector<int> parse_strictly_increasing(std::string const& spec,
 // (--r5r-no-ttm, --cutoff-masks) a directory that already holds a ttm.bin is
 // refused before anything is written, so an earlier run's matrix never stands
 // beside new totals.
+void refuse_earlier_ttm(fs::path const& dir) {
+  if (fs::exists(fs::symlink_status(dir / "ttm.bin"))) {
+    throw std::runtime_error(fmt::format(
+        "{} exists: accessibility-only output (--r5r-no-ttm) would leave an "
+        "earlier ttm.bin beside the new accessibility.csv; remove it or use "
+        "another --r5r-out directory",
+        (dir / "ttm.bin").string()));
+  }
+}
+
 struct r5r_output {
   r5r_output(fs::path const& dir,
              std::uint32_t const n_dests,
@@ -1693,12 +1703,8 @@ struct r5r_output {
     for (auto const c : cutoffs_min_) {
       zero_points_.push_back(decay_.reaches_zero_at(c * 60));
     }
-    if (!write_ttm_ && fs::exists(fs::symlink_status(dir / "ttm.bin"))) {
-      throw std::runtime_error(fmt::format(
-          "{} exists: accessibility-only output (--r5r-no-ttm) would leave an "
-          "earlier ttm.bin beside the new accessibility.csv; remove it or use "
-          "another --r5r-out directory",
-          (dir / "ttm.bin").string()));
+    if (!write_ttm_) {
+      refuse_earlier_ttm(dir);
     }
     fs::create_directories(dir);
     if (write_ttm_) {
@@ -2580,6 +2586,9 @@ int cmd_route(args const& a) {
         "--decay step, destinations as target, no --out / --with-transfers / "
         "--with-egress-stop, and at most {} departures",
         cutoff_masks::kMaxDepartures));
+  }
+  if (r5r_no_ttm) {
+    refuse_earlier_ttm(r5r_dir);  // before the --out stream is opened
   }
 
   auto const t_conn = clock_t_::now();

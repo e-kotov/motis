@@ -175,8 +175,8 @@ Bounds and modes:
   `kernel_thread_ms` (transit search; with `--range`, `raptor_execute_thread_ms`
   covers each departure's reset, start installation and RAPTOR run, and the
   rest of the kernel time is not only the finished copy per departure: it also
-  holds constructing each origin's Range-RAPTOR on its first departure, which
-  weighs most with many origins and few departures),
+  holds constructing each origin's Range-RAPTOR on its first departure, once
+  per origin, so its share should grow as each origin has fewer departures),
   `reduce_thread_ms` (egress propagation from stops to destinations),
   `direct_thread_ms` (direct-walk rows), `reset_thread_ms` (clearing the
   per-origin buffers), `write_thread_ms` (r5r outputs and stream records;
@@ -237,9 +237,9 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
     for full-origin runs where `ttm.bin` (origins × destinations × percentiles
     `u16`) would not fit. The accessibility values are unchanged. If the output
     directory already holds a `ttm.bin` (for example from an earlier matrix run),
-    `--r5r-no-ttm` and `--cutoff-masks` (in `route` and `r5r-reduce`) exit 2 before
-    writing anything, so an old matrix is never left beside new totals. Remove it
-    or choose another directory.
+    `route --r5r-no-ttm` (also with `--cutoff-masks`) and `r5r-reduce --r5r-no-ttm`
+    exit 2 before writing any output, a `--out` stream included, so an old matrix is
+    never left beside new totals. Remove it or choose another directory.
 - **`--cutoff-masks`** computes step-decay accessibility totals without the
   departure × destination table and its per-destination sort. Per stop, a prefix
   OR over arrival minutes gives, for every t, the set of departures (one bit each)
