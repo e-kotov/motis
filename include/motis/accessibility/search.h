@@ -16,6 +16,7 @@
 #include "nigiri/routing/one_to_all.h"
 #include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/raptor.h"
+#include "nigiri/routing/transfer_pruning.h"
 #include "nigiri/timetable.h"
 #include "nigiri/types.h"
 
@@ -50,6 +51,10 @@ struct reuse_ctx {
   // allowed arrival as a delta to that base (kInvalid: arrivals are finished).
   nigiri::day_idx_t base_{};
   nigiri::delta_t worst_{nigiri::kInvalidDelta<nigiri::direction::kForward>};
+  // --prune-transfers: the kept set the search boards after footpaths with.
+  nigiri::routing::transfer_pruning const* pruning_{nullptr};
+  // Nigiri's search counters, summed over the searches of this worker.
+  std::uint64_t n_routes_visited_{}, n_footpaths_visited_{};
 };
 
 // Nigiri versions with `one_to_all(tt, rtt, q, raptor_state&)` run the stock
@@ -67,7 +72,7 @@ constexpr bool kHasReusableOneToAll =
 // `finish` = false leaves one_to_all_arrivals_ as the search wrote them (the
 // caller then applies the finish rule itself, see the egress loop) and saves
 // the pass over all rounds and locations.
-template <bool Preds = false, typename TT>
+template <bool Preds = false, bool Prune = false, typename TT>
 nigiri::routing::raptor_state const& one_to_all_reuse(
     TT const& tt,
     nigiri::routing::query const& q,
@@ -82,6 +87,7 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
   };
   auto const t0 = clock_t_::now();
   if constexpr (kHasReusableOneToAll<TT>) {
+    static_assert(!Prune, "--prune-transfers needs the raptor built here");
     r::one_to_all<n::direction::kForward>(tt, nullptr, q, c.state_);
     c.scan_ns_ += ns(t0, clock_t_::now());
     c.worst_ = n::kInvalidDelta<n::direction::kForward>;  // already finished
@@ -99,7 +105,7 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
                        .count()};
   auto ra =
       r::raptor<n::direction::kForward, false, kVias,
-                r::search_mode::kOneToAll, Preds>{tt,
+                r::search_mode::kOneToAll, Preds, Prune>{tt,
                                            nullptr,
                                            c.state_,
                                            c.is_dest_,
@@ -116,6 +122,9 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
                                            q.no_compulsory_reservation_,
                                            q.transfer_time_settings_,
                                            q.prf_idx_};
+  if constexpr (Prune) {
+    ra.set_transfer_pruning(*c.pruning_);
+  }
   auto const worst_time_at_dest = start_time + q.max_travel_time_;
   auto const worst_at_dest = ra.to_delta(worst_time_at_dest);
   auto const t1 = clock_t_::now();
@@ -131,6 +140,8 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
   worst.fill(worst_time_at_dest);
   ra.execute(start_time, q.max_transfers_, worst, results);
   auto const t2 = clock_t_::now();
+  c.n_routes_visited_ += ra.get_stats().n_routes_visited_;
+  c.n_footpaths_visited_ += ra.get_stats().n_footpaths_visited_;
   c.base_ = base;
   c.worst_ = worst_at_dest;
   if (!finish) {
@@ -206,6 +217,7 @@ struct search_settings {
   bool journeys_{false};  // build the journey tree (one departure)
   bool native_preds_{false};
   bool compare_trees_{false};
+  bool prune_transfers_{false};  // board after kept footpaths only (rctx)
   std::string_view journeys_fault_{};  // deliberate CLI validation faults
   nigiri::day_idx_t window_base_{};
   nigiri::routing::clasz_mask_t clasz_mask_{};
@@ -333,7 +345,11 @@ void route_origin(nigiri::timetable const& tt,
                  : (s.reuse_state_
                         ? (s.journeys_ && s.native_preds_
                                ? one_to_all_reuse<true>(tt, q, rctx, s.target_stops_)
-                               : one_to_all_reuse(tt, q, rctx, s.target_stops_))
+                               : (s.prune_transfers_
+                                      ? one_to_all_reuse<false, true>(
+                                            tt, q, rctx, s.target_stops_)
+                                      : one_to_all_reuse(tt, q, rctx,
+                                                         s.target_stops_)))
                         : fresh);
     auto tr = clock_t_::now();
     tm.kernel_ns_ += static_cast<std::uint64_t>(

@@ -61,6 +61,7 @@
 #include "nigiri/routing/one_to_all.h"
 #include "nigiri/routing/query.h"
 #include "nigiri/routing/raptor/raptor.h"
+#include "nigiri/routing/transfer_pruning.h"
 #include "nigiri/timetable.h"
 #include "nigiri/types.h"
 
@@ -1984,6 +1985,219 @@ bool encode_bitmap(std::vector<T> const& tt,
   return true;
 }
 
+// ------------------------------------------ transfer pruning (opt-in)
+// `prune-transfers` computes the kept set of footpaths a search may board
+// after (nigiri/routing/transfer_pruning.h) for profile 0, the transit classes
+// and the default transfer time settings, which is what `route` searches
+// with, and writes it to a file that `route --prune-transfers FILE` reads.
+// File: "FILTRAK1", u32 version 1, u32 profile, u32 class mask, u64 footpath
+// count, u64 footpath fingerprint, then one byte (0/1) per footpath in the
+// order of tt.locations_.footpaths_out_[0].
+constexpr auto kPruneMagic = std::string_view{"FILTRAK1"};
+
+n::routing::clasz_mask_t transit_clasz_mask() {
+  return motis::to_clasz_mask(std::vector{motis::api::ModeEnum::TRANSIT});
+}
+
+std::uint64_t footpath_fingerprint(n::timetable const& tt,
+                                   n::profile_idx_t const prf) {
+  auto h = std::uint64_t{14695981039346656037ULL};
+  auto const add = [&](std::uint64_t const x) {
+    for (auto i = 0U; i != 8U; ++i) {
+      h ^= (x >> (8U * i)) & 0xFFU;
+      h *= 1099511628211ULL;
+    }
+  };
+  auto const& fps = tt.locations_.footpaths_out_[prf];
+  add(fps.size());
+  for (auto l = n::location_idx_t{0U}; l != fps.size(); ++l) {
+    add(fps[l].size());
+    for (auto const& fp : fps[l]) {
+      add(to_idx(fp.target()));
+      add(static_cast<std::uint64_t>(fp.duration().count()));
+    }
+  }
+  return h;
+}
+
+void write_pruning(std::string const& path,
+                   n::timetable const& tt,
+                   n::routing::transfer_pruning const& p) {
+  auto f = std::ofstream{};
+  open_output(f, path, std::ios::out | std::ios::binary | std::ios::trunc,
+              "--out");
+  auto const put = [&](auto const x) {
+    f.write(reinterpret_cast<char const*>(&x), sizeof(x));
+  };
+  f.write(kPruneMagic.data(), static_cast<std::streamsize>(kPruneMagic.size()));
+  put(std::uint32_t{1U});
+  put(static_cast<std::uint32_t>(p.prf_idx_));
+  put(static_cast<std::uint32_t>(p.allowed_claszes_));
+  put(static_cast<std::uint64_t>(p.n_footpaths_));
+  put(footpath_fingerprint(tt, p.prf_idx_));
+  for (auto i = std::size_t{0U}; i != p.n_footpaths_; ++i) {
+    put(static_cast<std::uint8_t>(p.is_kept(i) ? 1U : 0U));
+  }
+  f.close();
+  if (!f) {
+    throw std::runtime_error("write failed (--out)");
+  }
+}
+
+n::routing::transfer_pruning uniform_pruning(n::timetable const& tt,
+                                             bool const keep_all) {
+  auto p = n::routing::transfer_pruning{};
+  p.prf_idx_ = 0U;
+  p.allowed_claszes_ = transit_clasz_mask();
+  p.n_footpaths_ = tt.locations_.footpaths_out_[0U].data_.size();
+  p.kept_.resize(static_cast<n::bitvec::size_type>(p.n_footpaths_));
+  for (auto i = std::size_t{0U}; keep_all && i != p.n_footpaths_; ++i) {
+    p.kept_.set(static_cast<n::bitvec::size_type>(i), true);
+  }
+  p.n_kept_ = keep_all ? p.n_footpaths_ : 0U;
+  return p;
+}
+
+n::routing::transfer_pruning read_pruning(std::string const& path,
+                                          n::timetable const& tt) {
+  auto f = std::ifstream{path, std::ios::binary};
+  if (!f) {
+    throw std::runtime_error(fmt::format("cannot open {}", path));
+  }
+  auto const get = [&](auto& x) {
+    f.read(reinterpret_cast<char*>(&x), sizeof(x));
+  };
+  auto magic = std::string(kPruneMagic.size(), '\0');
+  f.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+  auto version = std::uint32_t{};
+  auto prf = std::uint32_t{};
+  auto mask = std::uint32_t{};
+  auto n_fp = std::uint64_t{};
+  auto fingerprint = std::uint64_t{};
+  get(version);
+  get(prf);
+  get(mask);
+  get(n_fp);
+  get(fingerprint);
+  if (!f || magic != kPruneMagic || version != 1U || prf != 0U ||
+      mask != transit_clasz_mask() ||
+      n_fp != tt.locations_.footpaths_out_[0U].data_.size() ||
+      fingerprint != footpath_fingerprint(tt, 0U)) {
+    throw std::runtime_error(fmt::format(
+        "--prune-transfers {}: not a kept set of this timetable's footpaths "
+        "(profile 0, transit classes)",
+        path));
+  }
+  auto p = uniform_pruning(tt, false);
+  for (auto i = std::size_t{0U}; i != n_fp; ++i) {
+    auto b = std::uint8_t{};
+    get(b);
+    if (b != 0U) {
+      p.kept_.set(static_cast<n::bitvec::size_type>(i), true);
+      ++p.n_kept_;
+    }
+  }
+  if (!f || f.peek() != std::ifstream::traits_type::eof()) {
+    throw std::runtime_error(
+        fmt::format("--prune-transfers {}: truncated or too long", path));
+  }
+  return p;
+}
+
+int cmd_prune_transfers(args const& a) {
+  auto const l = loaded{a.str("data")};
+  auto const& tt = *l.d_->tt_;
+  auto const n_threads =
+      static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
+  auto const out_path = a.str("out");
+  auto const csv_path = a.str("csv", "");
+  auto const json_path = a.str("json", "");
+  auto const check_samples = static_cast<std::uint32_t>(
+      a.checked("check-samples", 0, 0, 100'000'000));
+  auto const check_seed =
+      static_cast<std::uint64_t>(a.integer("check-seed", 1));
+  a.check_all_used();
+
+  auto const p = n::routing::compute_transfer_pruning(
+      tt, {.prf_idx_ = 0U,
+           .allowed_claszes_ = transit_clasz_mask(),
+           .transfer_time_settings_ = {},
+           .n_threads_ = n_threads});
+  write_pruning(out_path, tt, p);
+  if (!csv_path.empty()) {
+    auto f = std::ofstream{};
+    open_output(f, csv_path, std::ios::out | std::ios::trunc, "--csv");
+    f << "index,from,to,minutes,n_needed,kept\n";
+    auto const& fps = tt.locations_.footpaths_out_[0U];
+    for (auto x = n::location_idx_t{0U}; x != fps.size(); ++x) {
+      for (auto const& fp : fps[x]) {
+        auto const i = static_cast<std::size_t>(&fp - fps.data_.data());
+        f << i << ',' << to_idx(x) << ',' << to_idx(fp.target()) << ','
+          << fp.duration().count() << ',' << p.n_needed_[i] << ','
+          << (p.is_kept(i) ? 1 : 0) << '\n';
+      }
+    }
+    f.close();
+    if (!f) {
+      throw std::runtime_error("write failed (--csv)");
+    }
+  }
+  auto check = std::string{};
+  auto check_ok = true;
+  if (check_samples != 0U) {
+    auto const t0 = clock_t_::now();
+    auto const c = n::routing::check_transfer_pruning(tt, p, check_samples,
+                                                      check_seed, n_threads);
+    check_ok = c.n_needed_not_kept_ == 0U && c.n_below_two_ride_optimum_ == 0U;
+    check = fmt::format(
+        ",\"check\":{{\"samples\":{},\"seed\":{},\"start_situations\":{},"
+        "\"footpaths_checked\":{},\"needed\":{},\"needed_not_kept\":{},"
+        "\"threshold_disagrees\":{},\"below_two_ride_optimum\":{},"
+        "\"wall_ms\":{:.3f}}}",
+        check_samples, check_seed, c.n_start_situations_,
+        c.n_footpaths_checked_, c.n_needed_, c.n_needed_not_kept_,
+        c.n_threshold_disagrees_, c.n_below_two_ride_optimum_, ms_since(t0));
+  }
+  auto const json = fmt::format(
+      "{{\"tool\":\"motis-accessibility prune-transfers\",\"n_locations\":{},"
+      "\"profile\":0,\"clasz_mask\":{},\"n_footpaths\":{},\"n_kept\":{},"
+      "\"n_kept_for_safety\":{},\"n_start_situations\":{},\"threads\":{},"
+      "\"load_ms\":{:.3f},\"preprocess_wall_s\":{:.3f},"
+      "\"preprocess_thread_s\":{:.3f},\"fingerprint\":\"{:016x}\"{}}}",
+      tt.n_locations(), static_cast<unsigned>(p.allowed_claszes_),
+      p.n_footpaths_, p.n_kept_, p.n_kept_for_safety_, p.n_start_situations_,
+      n_threads, l.load_ms_, p.wall_seconds_, p.thread_seconds_,
+      footpath_fingerprint(tt, 0U), check);
+  if (!json_path.empty()) {
+    auto f = std::ofstream{};
+    open_output(f, json_path, std::ios::out | std::ios::trunc, "--json");
+    f << json << '\n';
+  }
+  fmt::println(stderr, "{}", json);
+  return check_ok ? 0 : 3;
+}
+
+// Finished one-to-all arrivals of the last search of a worker (the finish
+// rule of one_to_all: a round counts iff its arrival is earlier than every
+// lower round's and not later than the cap `worst`).
+template <typename Fn>
+void for_each_finished_arrival(n::routing::raptor_state const& s,
+                               n::delta_t const worst,
+                               Fn&& fn) {
+  constexpr auto kInvalid = n::kInvalidDelta<n::direction::kForward>;
+  auto const& arrivals = s.one_to_all_arrivals_;
+  for (auto l = 0U; l != s.n_locations_; ++l) {
+    auto running = kInvalid;
+    for (auto k = 0U; k != n::routing::kMaxTransfers + 2U; ++k) {
+      auto const v = arrivals[k][l];
+      if (v < running && v <= worst) {
+        running = v;
+        fn(k, l, v);
+      }
+    }
+  }
+}
+
 int cmd_route(args const& a) {
   auto const l = loaded{a.str("data")};
   auto const& tt = *l.d_->tt_;
@@ -2172,6 +2386,70 @@ int cmd_route(args const& a) {
         "Nigiri whose one_to_all does not take a caller state");
   }
 
+  // --prune-transfers FILE|all|none: after a ride, board after a footpath
+  // only if it is in the kept set (FILE from `prune-transfers`; all / none:
+  // every / no footpath, for checks and the ceiling). Arrivals still use every
+  // footpath. --prune-transfers-drop FROM:TO (location indices) removes one
+  // kept footpath (damage check).
+  auto const prune_arg = a.str("prune-transfers", "");
+  auto const prune_drop = a.str("prune-transfers-drop", "");
+  if (!prune_arg.empty() &&
+      (range || journeys || !reuse_state ||
+       macc::kHasReusableOneToAll<n::timetable>)) {
+    throw std::runtime_error(
+        "--prune-transfers needs --reuse-state, no --range and no journeys");
+  }
+  if (!prune_drop.empty() && prune_arg.empty()) {
+    throw std::runtime_error("--prune-transfers-drop needs --prune-transfers");
+  }
+  auto pruning = std::optional<n::routing::transfer_pruning>{};
+  if (!prune_arg.empty()) {
+    pruning = prune_arg == "all"    ? uniform_pruning(tt, true)
+              : prune_arg == "none" ? uniform_pruning(tt, false)
+                                    : read_pruning(prune_arg, tt);
+  }
+  if (!prune_drop.empty()) {
+    auto const parts = split(prune_drop, ':');
+    if (parts.size() != 2U) {
+      throw std::runtime_error("--prune-transfers-drop must be FROM:TO");
+    }
+    auto const from = parse_num<std::uint32_t>(parts[0]);
+    auto const to = parse_num<std::uint32_t>(parts[1]);
+    auto const& fps = tt.locations_.footpaths_out_[0U];
+    auto found = false;
+    if (from < fps.size()) {
+      for (auto const& fp : fps[n::location_idx_t{from}]) {
+        auto const i = static_cast<std::size_t>(&fp - fps.data_.data());
+        if (to_idx(fp.target()) == to && pruning->is_kept(i)) {
+          pruning->kept_.set(static_cast<n::bitvec::size_type>(i), false);
+          --pruning->n_kept_;
+          found = true;
+        }
+      }
+    }
+    if (!found) {
+      throw std::runtime_error(
+          fmt::format("--prune-transfers-drop {}: no kept footpath", prune_drop));
+    }
+  }
+  // --arrivals-digest FILE: per origin, a digest and the count of the
+  // finished one-to-all arrivals (every location and round).
+  // --arrivals-dump FILE [--arrivals-dump-every N]: those arrivals themselves
+  // ("FILTRAA1", u32 rounds, u32 locations, then per origin u32 index and
+  // rounds x locations i16, kInvalid where none) for the origins whose index
+  // is a multiple of N.
+  auto const arr_digest_path = a.str("arrivals-digest", "");
+  auto const arr_dump_path = a.str("arrivals-dump", "");
+  auto const arr_dump_every = static_cast<std::uint32_t>(
+      a.checked("arrivals-dump-every", 1, 1, kMaxPoints));
+  if ((!arr_digest_path.empty() || !arr_dump_path.empty()) &&
+      (range || !reuse_state || dep_count != 1U ||
+       macc::kHasReusableOneToAll<n::timetable>)) {
+    throw std::runtime_error(
+        "--arrivals-digest/--arrivals-dump need --reuse-state, no --range and "
+        "one departure");
+  }
+
   // r5r-style outputs (--r5r-out DIR): per origin, over the departures of the
   // window, percentiles of travel time to each destination (ttm.bin) and, with
   // --opportunities, accessibility per percentile and cutoff
@@ -2307,6 +2585,26 @@ int cmd_route(args const& a) {
   auto stats = egress_stats_t{};
   auto digest = row_digest_t{};
   auto const t_route = clock_t_::now();
+  auto n_routes_visited = std::atomic_uint64_t{0U};
+  auto n_footpaths_visited = std::atomic_uint64_t{0U};
+  constexpr auto kArrRows = n::routing::kMaxTransfers + 2U;
+  auto arr_digests = std::vector<std::pair<std::uint64_t, std::uint64_t>>(
+      arr_digest_path.empty() ? 0U : n_origins);
+  auto arr_dump = std::ofstream{};
+  auto arr_dump_mutex = std::mutex{};
+  if (!arr_dump_path.empty()) {
+    open_output(arr_dump, arr_dump_path,
+                std::ios::out | std::ios::binary | std::ios::trunc,
+                "--arrivals-dump");
+    arr_dump.write("FILTRAA1", 8);
+    auto const rows = static_cast<std::uint32_t>(kArrRows);
+    auto const n_loc = static_cast<std::uint32_t>(tt.n_locations());
+    arr_dump.write(reinterpret_cast<char const*>(&rows), 4);
+    arr_dump.write(reinterpret_cast<char const*>(&n_loc), 4);
+  }
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+  auto probe_sum = n::routing::raptor_phase_probe{};
+#endif
 
   auto r5r = std::optional<r5r_output>{};
   if (emit_r5r) {
@@ -2331,6 +2629,7 @@ int cmd_route(args const& a) {
       .journeys_ = journeys,
       .native_preds_ = native_preds,
       .compare_trees_ = tree_compare,
+      .prune_transfers_ = pruning.has_value(),
       .journeys_fault_ = journeys_fault,
       .window_base_ = window_base,
       .clasz_mask_ = clasz_mask};
@@ -2340,6 +2639,8 @@ int cmd_route(args const& a) {
     constexpr auto kUnreachableT = macc::search_worker<tt_t>::kUnreachableT;
     auto w = macc::search_worker<tt_t>{};
     w.resize(dep_count, n_dests, with_transfers, with_via);
+    w.rctx_.pruning_ = pruning.has_value() ? &*pruning : nullptr;
+    auto arr_buf = std::vector<n::delta_t>{};
     auto const& tt_buf = w.tt_buf_;
     auto const& tr_buf = w.tr_buf_;
     auto const& via_buf = w.via_buf_;
@@ -2377,6 +2678,41 @@ int cmd_route(args const& a) {
           std::span<std::uint32_t const>{direct.value_.data() + db, de - db},
           std::span<std::uint16_t const>{direct.minutes_.data() + db, de - db},
           egress, n_dests, n_egress_stops, w, tm, st);
+      auto const dump_this = !arr_dump_path.empty() && o % arr_dump_every == 0U;
+      if (!arr_digest_path.empty() || dump_this) {
+        auto hash = std::uint64_t{14695981039346656037ULL};
+        auto count = std::uint64_t{0U};
+        auto const mix = [&](std::uint64_t const x, unsigned const n_bytes) {
+          for (auto b = 0U; b != n_bytes; ++b) {
+            hash ^= (x >> (8U * b)) & 0xFFU;
+            hash *= 1099511628211ULL;
+          }
+        };
+        if (dump_this) {
+          arr_buf.assign(kArrRows * tt.n_locations(),
+                         n::kInvalidDelta<n::direction::kForward>);
+        }
+        for_each_finished_arrival(
+            w.rctx_.state_, w.rctx_.worst_,
+            [&](unsigned const k, unsigned const loc, n::delta_t const v) {
+              ++count;
+              mix(k, 1U);
+              mix(loc, 4U);
+              mix(static_cast<std::uint16_t>(v), 2U);
+              if (dump_this) {
+                arr_buf[k * tt.n_locations() + loc] = v;
+              }
+            });
+        if (!arr_digest_path.empty()) {
+          arr_digests[o] = {hash, count};
+        }
+        if (dump_this) {
+          auto const lock = std::lock_guard{arr_dump_mutex};
+          arr_dump.write(reinterpret_cast<char const*>(&o), 4);
+          arr_dump.write(reinterpret_cast<char const*>(arr_buf.data()),
+                         static_cast<std::streamsize>(arr_buf.size() * 2U));
+        }
+      }
       if constexpr (kStats) {
         st.add_rows(tt_buf.data(), dep_count, n_dests, kUnreachableT,
                     with_transfers, with_via);
@@ -2452,6 +2788,8 @@ int cmd_route(args const& a) {
     reuse_init_ns += w.rctx_.init_ns_;
     reuse_scan_ns += w.rctx_.scan_ns_;
     reuse_finish_ns += w.rctx_.finish_ns_;
+    n_routes_visited += w.rctx_.n_routes_visited_;
+    n_footpaths_visited += w.rctx_.n_footpaths_visited_;
     init_ns += tm.init_ns_;
     digest_ns += my_digest_ns;
     bitmap_records += my_bitmap_records;
@@ -2460,6 +2798,19 @@ int cmd_route(args const& a) {
     digest.merge(dg);
     jstats.merge(jc.st_);
     jstats_scan.merge(jx.st_);
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+    auto const& pr = n::routing::raptor_probe;
+    probe_sum.searches_ += pr.searches_;
+    probe_sum.execute_ns_ += pr.execute_ns_;
+    probe_sum.routes_ns_ += pr.routes_ns_;
+    probe_sum.transfers_ns_ += pr.transfers_ns_;
+    probe_sum.footpaths_ns_ += pr.footpaths_ns_;
+    probe_sum.arrivals_ns_ += pr.arrivals_ns_;
+    probe_sum.n_route_scans_ += pr.n_route_scans_;
+    probe_sum.n_route_scans_footpath_only_ += pr.n_route_scans_footpath_only_;
+    probe_sum.n_marks_ += pr.n_marks_;
+    probe_sum.n_marks_footpath_only_ += pr.n_marks_footpath_only_;
+#endif
   };
   auto worker = [&]() {
     auto const run = [&](auto const type_tag) {
@@ -2496,6 +2847,49 @@ int cmd_route(args const& a) {
   if (emit_r5r) {
     r5r->close();
   }
+  if (!arr_dump_path.empty()) {
+    arr_dump.close();
+    if (!arr_dump) {
+      throw std::runtime_error("write failed (--arrivals-dump)");
+    }
+  }
+  if (!arr_digest_path.empty()) {
+    auto f = std::ofstream{};
+    open_output(f, arr_digest_path, std::ios::out | std::ios::trunc,
+                "--arrivals-digest");
+    f << "origin,digest,n_arrivals\n";
+    for (auto const o : origin_list) {
+      f << o << ',' << fmt::format("{:016x}", arr_digests[o].first) << ','
+        << arr_digests[o].second << '\n';
+    }
+    f.close();
+    if (!f) {
+      throw std::runtime_error("write failed (--arrivals-digest)");
+    }
+  }
+  auto extra_json = fmt::format(
+      ",\"search\":{{\"n_routes_visited\":{},\"n_footpaths_visited\":{}}}",
+      n_routes_visited.load(), n_footpaths_visited.load());
+  if (pruning.has_value()) {
+    extra_json += fmt::format(
+        ",\"prune_transfers\":{{\"mode\":\"{}\",\"n_footpaths\":{},"
+        "\"n_kept\":{},\"dropped\":\"{}\"}}",
+        prune_arg == "all" || prune_arg == "none" ? prune_arg : "file",
+        pruning->n_footpaths_, pruning->n_kept_, prune_drop);
+  }
+#ifdef NIGIRI_RAPTOR_PHASE_PROBE
+  extra_json += fmt::format(
+      ",\"phase_probe\":{{\"searches\":{},\"execute_thread_ms\":{:.3f},"
+      "\"routes_thread_ms\":{:.3f},\"transfers_thread_ms\":{:.3f},"
+      "\"footpaths_thread_ms\":{:.3f},\"arrivals_thread_ms\":{:.3f},"
+      "\"route_scans\":{},\"route_scans_footpath_only\":{},"
+      "\"marks\":{},\"marks_footpath_only\":{}}}",
+      probe_sum.searches_, probe_sum.execute_ns_ / 1e6,
+      probe_sum.routes_ns_ / 1e6, probe_sum.transfers_ns_ / 1e6,
+      probe_sum.footpaths_ns_ / 1e6, probe_sum.arrivals_ns_ / 1e6,
+      probe_sum.n_route_scans_, probe_sum.n_route_scans_footpath_only_,
+      probe_sum.n_marks_, probe_sum.n_marks_footpath_only_);
+#endif
   if (emit_journeys) {
     if (binary_journeys) {
       jout << macc::journey_file_end(jstats.emitted_, jout_bytes);
@@ -2520,7 +2914,7 @@ int cmd_route(args const& a) {
       "\"pin_threads\":{},\"allowed_cpus\":\"{}\",\"range\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
       "finish_thread_ms\":{:.3f},\"row_init_thread_ms\":{:.3f},"
-      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}{}}}",
+      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}{}{}}}",
       h.version_, target_stops ? "stops" : "dests", egress_rounds, origin_from,
       origin_to, n_dests, dep_count, n_threads, discard, max_travel,
       static_cast<int>(max_transfers), n_queries.load(), l.load_ms_, conn_ms,
@@ -2567,7 +2961,8 @@ int cmd_route(args const& a) {
                           jstats_scan.labels_, jstats_scan.sum_,
                           jstats_scan.xor_, jstats_scan.bad())
                     : std::string{})
-          : std::string{});
+          : std::string{},
+      extra_json);
   if (!timing_path.empty()) {
     auto tj = std::ofstream{};
     open_output(tj, timing_path, std::ios::out | std::ios::trunc,
@@ -2594,7 +2989,8 @@ int cmd_route(args const& a) {
 int main(int ac, char** av) {
   if (ac < 2) {
     fmt::println(stderr,
-                 "usage: motis-accessibility <stops|connectors|direct|route> "
+                 "usage: motis-accessibility "
+                 "<stops|connectors|direct|route|prune-transfers> "
                  "--data DIR [options]\n(see tools/accessibility/README.md)");
     return 1;
   }
@@ -2611,6 +3007,8 @@ int main(int ac, char** av) {
       return cmd_direct(a);
     } else if (cmd == "route") {
       return cmd_route(a);
+    } else if (cmd == "prune-transfers") {
+      return cmd_prune_transfers(a);
     } else if (cmd == "r5r-reduce") {
       return cmd_r5r_reduce(a);
     } else if (cmd == "r5r-selftest") {
