@@ -42,7 +42,10 @@
 
 #include "utl/init_from.h"
 #include "utl/to_vec.h"
+#include "utl/verify.h"
 #include "utl/zip.h"
+
+#include "net/too_many_exception.h"
 
 #include "geo/latlng.h"
 
@@ -1223,8 +1226,10 @@ int cmd_direct(args const& a) {
 
   // --stage-timers: candidate selection (straight-line radius), then
   // motis::ep::one_to_many_direct (WALK) written out as osr::route does it:
-  // match the origin, match every candidate destination, one-to-many walking
-  // search. Output must be byte-identical to the stock call.
+  // the same configured limits (onetomany_max_many,
+  // street_routing_max_direct_seconds) with the same exceptions, match the
+  // origin, match every candidate destination, one-to-many walking search.
+  // Output and failures must be identical to the stock call.
   auto const stage_names = std::vector<std::string>{
       "candidates", "point_match", "dest_match", "walk_search", "collect"};
   auto stages = stage_ns{stage_names};
@@ -1240,6 +1245,21 @@ int cmd_direct(args const& a) {
   auto timed_direct = [&](geo::latlng const& origin,
                           std::vector<osr::location> const& many,
                           lap_timer& lt) {
+    // The checks at the top of motis::ep::one_to_many_direct, in its order.
+    auto const limits = r->config_.get_limits();
+    utl::verify<net::too_many_exception>(
+        many.size() <= limits.onetomany_max_many_,
+        "number of many locations too high ({} > {}). The server admin can "
+        "change this limit in config.yml with 'onetomany_max_many'. "
+        "See documentation for details.",
+        many.size(), limits.onetomany_max_many_);
+    utl::verify<net::too_many_exception>(
+        max_seconds <= limits.street_routing_max_direct_seconds_,
+        "maximun travel time too high ({} > {}). The server admin can "
+        "change this limit in config.yml with "
+        "'street_routing_max_direct_seconds'. "
+        "See documentation for details.",
+        max_seconds, limits.street_routing_max_direct_seconds_);
     auto const pp = motis::to_profile_parameters(profile, params);
     auto const from = osr::location{origin, osr::kNoLevel};
     auto from_m = osr::match_result{};

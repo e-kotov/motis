@@ -66,7 +66,10 @@ straight-line distance. Output: `point,stop,minutes`, where `stop` holds the
 destination index. `--stage-timers` writes the same search out as `osr::route`
 does it and reports `candidates` (radius filter), `point_match`, `dest_match`
 (snapping every candidate destination), `walk_search` and `collect`;
-`--timing-json F` as for `connectors`.
+`--timing-json F` as for `connectors`. Both arms apply the server's configured
+`onetomany_max_many` (candidates per origin) and `street_routing_max_direct_seconds`
+(`--max-seconds`) and fail alike when a limit is exceeded. `walk_search` includes
+building OSR's search state, which copies the destinations, and copying its results out.
 
 ### `export-tt`
 
