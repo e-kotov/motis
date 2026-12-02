@@ -1665,7 +1665,10 @@ std::vector<int> parse_strictly_increasing(std::string const& spec,
 // origin,opportunity,percentile,cutoff,accessibility. Per origin: for each
 // destination sort its per-departure travel times (seconds, unreached last),
 // take the percentiles, then accumulate opportunities with the decay function
-// in destination order (as TravelTimeReducer does).
+// in destination order (as TravelTimeReducer does). Without ttm.bin
+// (--r5r-no-ttm, --cutoff-masks) a directory that already holds a ttm.bin is
+// refused before anything is written, so an earlier run's matrix never stands
+// beside new totals.
 struct r5r_output {
   r5r_output(fs::path const& dir,
              std::uint32_t const n_dests,
@@ -1689,6 +1692,13 @@ struct r5r_output {
     }
     for (auto const c : cutoffs_min_) {
       zero_points_.push_back(decay_.reaches_zero_at(c * 60));
+    }
+    if (!write_ttm_ && fs::exists(fs::symlink_status(dir / "ttm.bin"))) {
+      throw std::runtime_error(fmt::format(
+          "{} exists: accessibility-only output (--r5r-no-ttm) would leave an "
+          "earlier ttm.bin beside the new accessibility.csv; remove it or use "
+          "another --r5r-out directory",
+          (dir / "ttm.bin").string()));
     }
     fs::create_directories(dir);
     if (write_ttm_) {

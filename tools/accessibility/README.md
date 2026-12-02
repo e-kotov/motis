@@ -229,7 +229,11 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
   - `accessibility.csv`: `origin,opportunity,percentile,cutoff,accessibility`.
   - `--r5r-no-ttm` (requires `--opportunities`) writes `accessibility.csv` only,
     for full-origin runs where `ttm.bin` (origins × destinations × percentiles
-    `u16`) would not fit. The accessibility values are unchanged.
+    `u16`) would not fit. The accessibility values are unchanged. If the output
+    directory already holds a `ttm.bin` (for example from an earlier matrix run),
+    `--r5r-no-ttm` and `--cutoff-masks` (in `route` and `r5r-reduce`) exit 2 before
+    writing anything, so an old matrix is never left beside new totals. Remove it
+    or choose another directory.
 - **`--cutoff-masks`** computes step-decay accessibility totals without the
   departure × destination table and its per-destination sort. Per stop, a prefix
   OR over arrival minutes gives, for every t, the set of departures (one bit each)

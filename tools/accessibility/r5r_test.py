@@ -12,7 +12,9 @@ These cases use a hand-written travel-time-only output (p50) that the reference
 without --opportunities reports IDENTICAL, so a false IDENTICAL cannot pass.
 With the binary also `r5r-reduce`: on the valid stream its outputs equal the
 reference (IDENTICAL), it rejects the same invalid inputs (exit 2), and the same
-cutoff cases are rejected against its own travel-time-only output.
+cutoff cases are rejected against its own travel-time-only output. An
+accessibility-only run (--r5r-no-ttm) into a directory holding an earlier
+ttm.bin is rejected (exit 2) and leaves both files unchanged.
 Also exercises valid and malformed opportunity CSVs, duplicate origins, strict integer tokens,
 zero departures and accessibility option dependencies. With a retained
 rules-midnight import, repeat the CSV cases through route using hand-written
@@ -324,6 +326,32 @@ def main():
         rc, out = run([binary, "r5r-reduce", "--stream", valid, "--r5r-out", tt_bin, "--percentiles", "50"])
         expect("r5r-reduce writes a travel-time-only output", rc == 0, f"(rc={rc}: {out[-160:]})")
         cutoff_cases(tt_bin, "r5r-reduce")
+        # A directory that already holds ttm.bin refuses an accessibility-only run (exit 2) and keeps
+        # both files of the earlier run, so the old matrix never stands beside new totals. The second
+        # run uses other cutoffs, so an accepted run would change accessibility.csv.
+        reused = os.path.join(tmp, "reused")
+        acc_args = ["--stream", valid, "--opportunities", opp, "--opportunity-columns", "pop"]
+        rc, out = run([binary, "r5r-reduce", "--r5r-out", reused] + acc_args + OPTS)
+        expect("r5r-reduce writes the matrix and totals of a first run", rc == 0, f"(rc={rc}: {out[-160:]})")
+
+        def files(d):
+            return {n: Path(d, n).read_bytes() if Path(d, n).exists() else None
+                    for n in ("ttm.bin", "accessibility.csv")}
+
+        first = files(reused)
+        second = ["--percentiles", "5,50,100", "--cutoffs", "20,40", "--decay", "step", "--r5r-no-ttm"]
+        rc, out = run([binary, "r5r-reduce", "--r5r-out", reused] + acc_args + second)
+        expect("r5r-reduce --r5r-no-ttm refuses a directory holding ttm.bin",
+               rc == 2 and out.startswith("error: ") and "ttm.bin exists" in out, f"(rc={rc}: {out[-200:]})")
+        expect("the refused run keeps the first run's ttm.bin and accessibility.csv", files(reused) == first)
+        fresh = os.path.join(tmp, "fresh-no-ttm")
+        rc, out = run([binary, "r5r-reduce", "--r5r-out", fresh] + acc_args + second)
+        expect("r5r-reduce --r5r-no-ttm writes accessibility.csv only into a fresh directory",
+               rc == 0 and not os.path.exists(os.path.join(fresh, "ttm.bin"))
+               and os.path.exists(os.path.join(fresh, "accessibility.csv")), f"(rc={rc}: {out[-160:]})")
+        rc, out = run([binary, "r5r-reduce", "--r5r-out", fresh] + acc_args + OPTS)
+        expect("a matrix-enabled run may reuse an accessibility-only directory",
+               rc == 0 and files(fresh) == files(reused), f"(rc={rc}: {out[-160:]})")
         for label, args, reason in negative:
             cmd = [binary, "r5r-reduce", "--r5r-out", os.path.join(tmp, "neg"),
                    "--opportunities", opp, "--opportunity-columns", "pop"] + args
