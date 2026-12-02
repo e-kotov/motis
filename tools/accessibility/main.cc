@@ -2116,25 +2116,34 @@ int cmd_prune_transfers(args const& a) {
       a.checked("check-samples", 0, 0, 100'000'000));
   auto const check_seed =
       static_cast<std::uint64_t>(a.integer("check-seed", 1));
+  auto const rule_arg = a.str("rule", "intermediate");
   a.check_all_used();
+  if (rule_arg != "intermediate" && rule_arg != "end-state") {
+    throw std::runtime_error("--rule must be intermediate or end-state");
+  }
+  auto const rule = rule_arg == "end-state"
+                        ? n::routing::transfer_pruning_rule::kEndState
+                        : n::routing::transfer_pruning_rule::kIntermediate;
 
   auto const p = n::routing::compute_transfer_pruning(
       tt, {.prf_idx_ = 0U,
            .allowed_claszes_ = transit_clasz_mask(),
            .transfer_time_settings_ = {},
-           .n_threads_ = n_threads});
+           .n_threads_ = n_threads,
+           .rule_ = rule});
   write_pruning(out_path, tt, p);
   if (!csv_path.empty()) {
     auto f = std::ofstream{};
     open_output(f, csv_path, std::ios::out | std::ios::trunc, "--csv");
-    f << "index,from,to,minutes,n_needed,kept\n";
+    f << "index,from,to,minutes,n_needed,n_needed_end_state,kept\n";
     auto const& fps = tt.locations_.footpaths_out_[0U];
     for (auto x = n::location_idx_t{0U}; x != fps.size(); ++x) {
       for (auto const& fp : fps[x]) {
         auto const i = static_cast<std::size_t>(&fp - fps.data_.data());
         f << i << ',' << to_idx(x) << ',' << to_idx(fp.target()) << ','
           << fp.duration().count() << ',' << p.n_needed_[i] << ','
-          << (p.is_kept(i) ? 1 : 0) << '\n';
+          << p.n_needed_end_state_[i] << ',' << (p.is_kept(i) ? 1 : 0)
+          << '\n';
       }
     }
     f.close();
@@ -2148,24 +2157,35 @@ int cmd_prune_transfers(args const& a) {
     auto const t0 = clock_t_::now();
     auto const c = n::routing::check_transfer_pruning(tt, p, check_samples,
                                                       check_seed, n_threads);
-    check_ok = c.n_needed_not_kept_ == 0U && c.n_below_two_ride_optimum_ == 0U;
+    check_ok = c.n_needed_not_kept_ == 0U &&
+               c.n_below_two_ride_optimum_ == 0U &&
+               c.n_ready_disagrees_ == 0U && c.n_in_time_board_later_ == 0U &&
+               c.n_dropped_without_earlier_way_ == 0U;
     check = fmt::format(
         ",\"check\":{{\"samples\":{},\"seed\":{},\"start_situations\":{},"
-        "\"footpaths_checked\":{},\"needed\":{},\"needed_not_kept\":{},"
-        "\"threshold_disagrees\":{},\"below_two_ride_optimum\":{},"
+        "\"footpaths_checked\":{},\"in_time\":{},\"needed\":{},"
+        "\"needed_not_kept\":{},\"threshold_disagrees\":{},"
+        "\"below_two_ride_optimum\":{},\"ready_compared\":{},"
+        "\"ready_disagrees\":{},\"in_time_board_later\":{},"
+        "\"dropped_in_time\":{},\"dropped_without_earlier_way\":{},"
         "\"wall_ms\":{:.3f}}}",
         check_samples, check_seed, c.n_start_situations_,
-        c.n_footpaths_checked_, c.n_needed_, c.n_needed_not_kept_,
-        c.n_threshold_disagrees_, c.n_below_two_ride_optimum_, ms_since(t0));
+        c.n_footpaths_checked_, c.n_in_time_, c.n_needed_,
+        c.n_needed_not_kept_, c.n_threshold_disagrees_,
+        c.n_below_two_ride_optimum_, c.n_ready_compared_,
+        c.n_ready_disagrees_, c.n_in_time_board_later_, c.n_dropped_in_time_,
+        c.n_dropped_without_earlier_way_, ms_since(t0));
   }
   auto const json = fmt::format(
       "{{\"tool\":\"motis-accessibility prune-transfers\",\"n_locations\":{},"
-      "\"profile\":0,\"clasz_mask\":{},\"n_footpaths\":{},\"n_kept\":{},"
+      "\"profile\":0,\"clasz_mask\":{},\"rule\":\"{}\",\"n_footpaths\":{},"
+      "\"n_kept\":{},\"n_kept_end_state\":{},"
       "\"n_kept_for_safety\":{},\"n_start_situations\":{},\"threads\":{},"
       "\"load_ms\":{:.3f},\"preprocess_wall_s\":{:.3f},"
       "\"preprocess_thread_s\":{:.3f},\"fingerprint\":\"{:016x}\"{}}}",
-      tt.n_locations(), static_cast<unsigned>(p.allowed_claszes_),
-      p.n_footpaths_, p.n_kept_, p.n_kept_for_safety_, p.n_start_situations_,
+      tt.n_locations(), static_cast<unsigned>(p.allowed_claszes_), rule_arg,
+      p.n_footpaths_, p.n_kept_, p.n_kept_end_state_, p.n_kept_for_safety_,
+      p.n_start_situations_,
       n_threads, l.load_ms_, p.wall_seconds_, p.thread_seconds_,
       footpath_fingerprint(tt, 0U), check);
   if (!json_path.empty()) {
@@ -2814,6 +2834,8 @@ int cmd_route(args const& a) {
     probe_sum.n_route_scans_footpath_only_ += pr.n_route_scans_footpath_only_;
     probe_sum.n_marks_ += pr.n_marks_;
     probe_sum.n_marks_footpath_only_ += pr.n_marks_footpath_only_;
+    probe_sum.n_replace_unset_best_ += pr.n_replace_unset_best_;
+    probe_sum.n_replace_by_later_ += pr.n_replace_by_later_;
 #endif
   };
   auto worker = [&]() {
@@ -2887,12 +2909,14 @@ int cmd_route(args const& a) {
       "\"routes_thread_ms\":{:.3f},\"transfers_thread_ms\":{:.3f},"
       "\"footpaths_thread_ms\":{:.3f},\"arrivals_thread_ms\":{:.3f},"
       "\"route_scans\":{},\"route_scans_footpath_only\":{},"
-      "\"marks\":{},\"marks_footpath_only\":{}}}",
+      "\"marks\":{},\"marks_footpath_only\":{},"
+      "\"replace_unset_best\":{},\"replace_by_later\":{}}}",
       probe_sum.searches_, probe_sum.execute_ns_ / 1e6,
       probe_sum.routes_ns_ / 1e6, probe_sum.transfers_ns_ / 1e6,
       probe_sum.footpaths_ns_ / 1e6, probe_sum.arrivals_ns_ / 1e6,
       probe_sum.n_route_scans_, probe_sum.n_route_scans_footpath_only_,
-      probe_sum.n_marks_, probe_sum.n_marks_footpath_only_);
+      probe_sum.n_marks_, probe_sum.n_marks_footpath_only_,
+      probe_sum.n_replace_unset_best_, probe_sum.n_replace_by_later_);
 #endif
   if (emit_journeys) {
     if (binary_journeys) {

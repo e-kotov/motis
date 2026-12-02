@@ -239,15 +239,26 @@ from the origin no later than by transit therefore offers no transit egress.
 ### Transfer pruning (experimental, off by default)
 
 `motis-accessibility prune-transfers --data DIR --out KEPT.bin [--csv FILE]
-[--json FILE] [--threads N] [--check-samples N --check-seed S]` computes Nigiri's
-kept set of footpaths (`nigiri/routing/transfer_pruning.h`) for profile 0, the
-transit classes and the default transfer times. A footpath is kept if some optimal
-stretch of at most two rides needs it between its rides: from some departure at
-some stop, the ride after it reaches a stop by vehicle at the earliest two-ride
-arrival there, earlier than any one-ride arrival. The file is bound to the
-timetable's footpaths by a fingerprint. `--check-samples` re-derives that need
-for sampled departures by separate one-ride searches; it exits 3 if a needed
-footpath is missing from the set.
+[--json FILE] [--threads N] [--rule intermediate|end-state] [--check-samples N
+--check-seed S]` computes Nigiri's kept set of footpaths
+(`nigiri/routing/transfer_pruning.h`) for profile 0, the transit classes and the
+default transfer times. The pruning is an independent implementation, in Nigiri's
+own types, of the idea of the state-aware one-hop shortcut search in pull request 3
+of `andrii-rohovyi/PublicTransitRoutingWithUnlimitedTransfer` (revision
+`804ae7d15827aaddd975c3b60dcc87bc6b808989`, MIT licence); no code was taken from it.
+A footpath is kept if some optimal stretch of at most two rides needs it between
+its rides: from some departure at some stop, the ride after it reaches a stop by
+vehicle at the earliest two-ride arrival there, earlier than any one-ride arrival
+(`end-state`). The default rule, `intermediate`, keeps such a footpath only if its
+walk also makes the passenger ready to board at its end at the earliest time
+possible with at most one ride (ties keep). The file is bound to the timetable's
+footpaths by a fingerprint; it does not record the rule. The CSV gives, per
+footpath, the departures that need it under the chosen rule and under `end-state`.
+`--check-samples` re-derives that need for sampled departures by separate one-ride
+searches and checks that every footpath in time but not kept has a strictly earlier
+way to be ready at its end (the start, a change at the same stop or a kept
+footpath) in the pruned search itself; it exits 3 if a needed footpath is missing
+from the set or that check fails.
 
 `route --prune-transfers KEPT.bin` then boards after a footpath only if the footpath
 is kept. Every footpath still gives arrivals, so the final walk is unchanged, and
