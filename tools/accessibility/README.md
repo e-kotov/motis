@@ -173,7 +173,10 @@ Bounds and modes:
 - The timing JSON records the effective `max_transfers`, `max_travel_minutes`,
   `egress_rounds`, `discard` and the stage times. Thread-time sums:
   `kernel_thread_ms` (transit search; with `--range`, `raptor_execute_thread_ms`
-  is the RAPTOR itself and the rest the finished copy per departure),
+  covers each departure's reset, start installation and RAPTOR run, and the
+  rest of the kernel time is not only the finished copy per departure: it also
+  holds constructing each origin's Range-RAPTOR on its first departure, which
+  weighs most with many origins and few departures),
   `reduce_thread_ms` (egress propagation from stops to destinations),
   `direct_thread_ms` (direct-walk rows), `reset_thread_ms` (clearing the
   per-origin buffers), `write_thread_ms` (r5r outputs and stream records;
@@ -181,6 +184,9 @@ Bounds and modes:
   accessibility, `r5r_format_thread_ms` and `r5r_write_thread_ms`, which
   includes waiting for the output lock). `route_wall_ms` is the wall time of the
   routing phase; `load_ms`, `connectors_ms` and `opportunities_ms` are before it.
+  The sums add all worker threads, so they can exceed wall time, and some nest
+  (the `r5r_*` stages lie inside `write_thread_ms`): neither a stage's share nor
+  a difference of two sums is exclusive CPU time.
 
 Nigiri `one_to_all` keeps a round's arrival at a stop only if it is strictly earlier
 than all earlier rounds. With stock egress (k ≥ 1 only), a stop reachable on foot
@@ -248,7 +254,8 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
   `--decay step`, destinations as target, no `--out`, `--with-transfers` or
   `--with-egress-stop`, and at most 128 departures. The timing JSON reports
   `cutoff_mask_origins`; with the masks, `reduce_thread_ms` is recording the
-  per-stop arrivals and `write_thread_ms` includes the mask reduction.
+  per-stop arrivals, the direct walk moves into the mask reduction, and
+  `write_thread_ms` and `r5r_reduce_thread_ms` include that reduction.
 - **`motis-accessibility r5r-reduce --stream S.bin --r5r-out DIR ...`** computes
   the same two files from a raw `route --out` stream, with the same options. It is
   the output-equivalent "raw stream + reducer" path.

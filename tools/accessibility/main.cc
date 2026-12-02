@@ -2649,7 +2649,8 @@ int cmd_route(args const& a) {
   auto reuse_finish_ns = std::atomic_uint64_t{0U};
   // Stage times (thread sums): buffer reset per origin, direct walk rows,
   // Range-RAPTOR execute (the rest of the kernel time is the finished copy
-  // per departure), and the r5r stages (percentiles and accessibility, row
+  // per departure plus, on each origin's first departure, constructing its
+  // Range-RAPTOR), and the r5r stages (percentiles and accessibility, row
   // formatting, writing; with --cutoff-masks, r5r_reduce is the mask
   // reduction).
   auto const route_stage_names =
