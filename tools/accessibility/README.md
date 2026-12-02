@@ -236,6 +236,34 @@ Nigiri `one_to_all` keeps a round's arrival at a stop only if it is strictly ear
 than all earlier rounds. With stock egress (k ≥ 1 only), a stop reachable on foot
 from the origin no later than by transit therefore offers no transit egress.
 
+### Transfer pruning (experimental, off by default)
+
+`motis-accessibility prune-transfers --data DIR --out KEPT.bin [--csv FILE]
+[--json FILE] [--threads N] [--check-samples N --check-seed S]` computes Nigiri's
+kept set of footpaths (`nigiri/routing/transfer_pruning.h`) for profile 0, the
+transit classes and the default transfer times. A footpath is kept if some optimal
+stretch of at most two rides needs it between its rides: from some departure at
+some stop, the ride after it reaches a stop by vehicle at the earliest two-ride
+arrival there, earlier than any one-ride arrival. The file is bound to the
+timetable's footpaths by a fingerprint. `--check-samples` re-derives that need
+for sampled departures by separate one-ride searches; it exits 3 if a needed
+footpath is missing from the set.
+
+`route --prune-transfers KEPT.bin` then boards after a footpath only if the footpath
+is kept. Every footpath still gives arrivals, so the final walk is unchanged, and
+the arrivals equal those without the option. It needs `--reuse-state` and one
+search per departure: `--range` and the journey options are refused. `all` and
+`none` instead of a file keep every footpath or none (for checks; `none` gives
+wrong results). `--prune-transfers-drop FROM:TO` removes one kept footpath
+(location indices), for checking that a comparison detects damage.
+
+`route --arrivals-digest FILE` writes, per origin, a digest and the count of the
+finished per-round arrivals at every location (one departure, `--reuse-state`).
+`--arrivals-dump FILE [--arrivals-dump-every N]` writes those arrivals themselves
+(`FILTRAA1`, u32 rounds, u32 locations, then per origin u32 index and rounds ×
+locations i16, 32767 where none). The timing JSON also reports Nigiri's route and
+footpath counters (`search`) and, with `--prune-transfers`, the kept count.
+
 ### r5r-style outputs (`route --r5r-out DIR`)
 
 These outputs are computed per origin while routing, over the departures of the
