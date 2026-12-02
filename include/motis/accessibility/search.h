@@ -172,6 +172,17 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
   return c.state_;
 }
 
+// --prune-transfers: the search with Nigiri's transfer pruning, kept out of
+// line so that the default search loop of route_origin compiles as without it.
+template <typename TT>
+[[gnu::noinline]] nigiri::routing::raptor_state const& one_to_all_pruned(
+    TT const& tt,
+    nigiri::routing::query const& q,
+    reuse_ctx& c,
+    bool const finish) {
+  return one_to_all_reuse<false, true>(tt, q, c, finish);
+}
+
 // ---------------------------------------------------- Range-RAPTOR window
 // One raptor per origin handles the departures latest first, as Nigiri's own
 // range search does: only next_start_time() resets between departures, so
@@ -346,8 +357,8 @@ void route_origin(nigiri::timetable const& tt,
                         ? (s.journeys_ && s.native_preds_
                                ? one_to_all_reuse<true>(tt, q, rctx, s.target_stops_)
                                : (s.prune_transfers_
-                                      ? one_to_all_reuse<false, true>(
-                                            tt, q, rctx, s.target_stops_)
+                                      ? one_to_all_pruned(tt, q, rctx,
+                                                          s.target_stops_)
                                       : one_to_all_reuse(tt, q, rctx,
                                                          s.target_stops_)))
                         : fresh);
