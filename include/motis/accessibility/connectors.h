@@ -93,6 +93,8 @@ std::vector<std::vector<point_connector>> compute_connectors(
 // straight-line distance: stock motis::ep::one_to_many_direct (WALK, FOOT),
 // durations rounded up to whole minutes. Returns (destination, minutes) in
 // destination order for the destinations reached within `max_seconds`.
+// Candidates are sent in chunks of at most `onetomany_max_many` (config.yml
+// limits), the per-call limit of one_to_many_direct.
 std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     ep::routing const&,
     geo::latlng const& origin,

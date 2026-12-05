@@ -16,6 +16,7 @@
 #include "osr/location.h"
 
 #include "motis-api/motis-api.h"
+#include "motis/config.h"
 #include "motis/endpoints/one_to_many.h"
 #include "motis/endpoints/routing.h"
 #include "motis/gbfs/routing_data.h"
@@ -178,16 +179,30 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
   if (many.empty()) {
     return out;
   }
-  auto const res = ep::one_to_many_direct(
-      r.config_, *r.w_, *r.l_, api::ModeEnum::WALK,
-      osr::location{origin, osr::kNoLevel}, many, max_seconds,
-      max_matching_distance, osr::direction::kForward, params,
-      api::PedestrianProfileEnum::FOOT, api::ElevationCostsEnum::NONE,
-      r.elevations_, false);
-  for (auto k = 0U; k != res.size(); ++k) {
-    if (res[k].duration_.has_value()) {
-      out.emplace_back(cand[k], static_cast<std::uint16_t>(
-                                    std::ceil(*res[k].duration_ / 60.0)));
+  // one_to_many_direct rejects more than onetomany_max_many targets per call,
+  // so send the candidates in chunks of at most that size, in candidate
+  // order. Each target's walk is the shortest path from the origin; only the
+  // set of targets sharing one search changes, so the result is expected to
+  // equal that of one call with all candidates.
+  auto const chunk = std::max<std::size_t>(
+      1U, r.config_.get_limits().onetomany_max_many_);
+  auto part = std::vector<osr::location>{};
+  for (auto b = std::size_t{0U}; b < many.size(); b += chunk) {
+    auto const e = std::min(many.size(), b + chunk);
+    part.assign(begin(many) + static_cast<std::ptrdiff_t>(b),
+                begin(many) + static_cast<std::ptrdiff_t>(e));
+    auto const res = ep::one_to_many_direct(
+        r.config_, *r.w_, *r.l_, api::ModeEnum::WALK,
+        osr::location{origin, osr::kNoLevel}, part, max_seconds,
+        max_matching_distance, osr::direction::kForward, params,
+        api::PedestrianProfileEnum::FOOT, api::ElevationCostsEnum::NONE,
+        r.elevations_, false);
+    for (auto k = std::size_t{0U}; k != res.size(); ++k) {
+      if (res[k].duration_.has_value()) {
+        out.emplace_back(cand[b + k],
+                         static_cast<std::uint16_t>(
+                             std::ceil(*res[k].duration_ / 60.0)));
+      }
     }
   }
   return out;
