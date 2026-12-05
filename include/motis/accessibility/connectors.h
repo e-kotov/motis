@@ -89,14 +89,20 @@ struct walk_length {
   double approach_m_{0.0};
 };
 
-// Walk length of a reconstructed path between positions `a` and `b`.
-walk_length path_length(osr::path const&, geo::latlng const& a,
-                        geo::latlng const& b);
+// Walk length of a path found by an OSR search from `from` to `to` in
+// direction `dir` (OSR orders the path in travel direction). The
+// point-to-street stretch is computed only with `with_approach`.
+walk_length path_length(osr::path const&,
+                        geo::latlng const& from,
+                        geo::latlng const& to,
+                        osr::direction dir,
+                        bool with_approach);
 
 // As above, plus (when `lengths` is not null) the walk length of every
 // returned connector, in the same order: the path to that location is rebuilt
-// from the point's search after the search ends. Without `lengths` the work
-// and the result are exactly those of the stock search.
+// from the point's search after the search ends (zero for the zero-cost
+// equivalent-stop offsets of a stop start). Without `lengths` the work and the
+// result are exactly those of the stock search.
 std::vector<std::vector<point_connector>> compute_connectors(
     ep::routing const&,
     std::span<place_t const> points,
@@ -107,7 +113,8 @@ std::vector<std::vector<point_connector>> compute_connectors(
     unsigned n_threads,
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::time_point::max(),
-    std::vector<std::vector<walk_length>>* lengths = nullptr);
+    std::vector<std::vector<walk_length>>* lengths = nullptr,
+    bool with_approach = true);
 
 // Direct walks from `origin` to every destination within `radius_m`
 // straight-line distance: stock motis::ep::one_to_many_direct (WALK, FOOT),
@@ -123,8 +130,9 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     osr_parameters const&);
 
 // The same direct walks with the walk length of each returned pair (same
-// order). Runs the same OSR one-to-many search with path reconstruction on;
-// durations, and so the minutes, are those of compute_direct.
+// order). Runs the same OSR one-to-many search with path reconstruction on,
+// under the same configured limits; durations, and so the minutes, are those
+// of compute_direct.
 std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     ep::routing const&,
     geo::latlng const& origin,
@@ -133,6 +141,7 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     double radius_m,
     double max_matching_distance,
     osr_parameters const&,
-    std::vector<walk_length>& lengths);
+    std::vector<walk_length>& lengths,
+    bool with_approach);
 
 }  // namespace motis::accessibility

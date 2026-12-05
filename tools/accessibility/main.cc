@@ -482,7 +482,8 @@ motis::osr_parameters walk_params(args const& a) {
 // 65535) with the length of each walk's OSR path. `full` (the default when the
 // flag has no value) includes the straight-line stretch from each query
 // position to the street it is matched to; `network` is the path along the
-// streets only (osr::path::dist_). Without the flag nothing changes.
+// streets only (osr::path::dist_) and does not compute the stretch. Without
+// the flag nothing changes.
 enum class walk_metres_mode { kOff, kNetwork, kFull };
 
 walk_metres_mode get_walk_metres(args const& a) {
@@ -1050,7 +1051,8 @@ int cmd_connectors(args const& a) {
   auto const results = macc::compute_connectors(
       *r, points, dir, max, max_matching, params, std::max(1U, n_threads),
       std::chrono::steady_clock::time_point::max(),
-      metres == walk_metres_mode::kOff ? nullptr : &lengths);
+      metres == walk_metres_mode::kOff ? nullptr : &lengths,
+      metres == walk_metres_mode::kFull);
   auto out = std::ofstream{out_path};
   auto n = std::size_t{0U};
   if (metres == walk_metres_mode::kOff) {
@@ -1121,9 +1123,9 @@ int cmd_direct(args const& a) {
         results[i] = macc::compute_direct(*r, origins[i], dests, max_seconds,
                                           radius, max_matching, params);
       } else {
-        results[i] = macc::compute_direct(*r, origins[i], dests, max_seconds,
-                                          radius, max_matching, params,
-                                          lengths[i]);
+        results[i] = macc::compute_direct(
+            *r, origins[i], dests, max_seconds, radius, max_matching, params,
+            lengths[i], metres == walk_metres_mode::kFull);
       }
     }
   };

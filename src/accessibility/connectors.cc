@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <type_traits>
@@ -17,8 +18,13 @@
 
 #include "geo/latlng.h"
 
+#include "net/too_many_exception.h"
+#include "utl/verify.h"
+
 #include "osr/location.h"
 #include "osr/routing/route.h"
+
+#include "motis/config.h"
 
 #include "motis-api/motis-api.h"
 #include "motis/endpoints/one_to_many.h"
@@ -99,16 +105,35 @@ deadline_exceeded::deadline_exceeded(std::size_t const done,
       done_{done},
       total_{total} {}
 
+namespace {
+
+// Test hook for the correctness checks only (unset in normal use):
+//   segments      street segments only, forgetting the partial end segments;
+//   zero-approach no point-to-street stretch;
+//   wrong-end     each query position paired with the other end's projection.
+enum class fault_t { kNone, kSegments, kZeroApproach, kWrongEnd };
+
+fault_t get_fault() {
+  auto const* v = std::getenv("MOTIS_ACC_WALK_METRES_FAULT");
+  if (v == nullptr) {
+    return fault_t::kNone;
+  }
+  auto const s = std::string_view{v};
+  return s == "zero-approach" ? fault_t::kZeroApproach
+         : s == "wrong-end"   ? fault_t::kWrongEnd
+                              : fault_t::kSegments;
+}
+
+}  // namespace
+
 walk_length path_length(osr::path const& p,
-                        geo::latlng const& a,
-                        geo::latlng const& b) {
+                        geo::latlng const& from,
+                        geo::latlng const& to,
+                        osr::direction const dir,
+                        bool const with_approach) {
+  static auto const fault = get_fault();
   auto out = walk_length{.network_m_ = p.dist_};
-  // Test hook for the correctness check only: a plausible bug (summing the
-  // street segments and forgetting the partial end segments) that the check
-  // against the router's own path lengths must reject.
-  static auto const fault =
-      std::getenv("MOTIS_ACC_WALK_METRES_FAULT") != nullptr;
-  if (fault) {
+  if (fault == fault_t::kSegments) {
     out.network_m_ = 0.0;
     for (auto const& s : p.segments_) {
       if (s.way_ != osr::way_idx_t::invalid()) {
@@ -116,18 +141,26 @@ walk_length path_length(osr::path const& p,
       }
     }
   }
-  if (p.segments_.empty() || p.segments_.front().polyline_.empty() ||
+  if (!with_approach || fault == fault_t::kZeroApproach ||
+      p.segments_.empty() || p.segments_.front().polyline_.empty() ||
       p.segments_.back().polyline_.empty()) {
     return out;
   }
-  // Both end segments start or end at the projection of the query position
-  // onto its matched way (osr::lookup::get_node_candidate_path, the same-way
-  // stretch and the short direct path alike). Which end belongs to which query
-  // position depends on the search direction, so take the cheaper pairing.
-  auto const& f = p.segments_.front().polyline_.front();
-  auto const& l = p.segments_.back().polyline_.back();
-  out.approach_m_ = std::min(geo::distance(a, f) + geo::distance(b, l),
-                             geo::distance(a, l) + geo::distance(b, f));
+  // OSR orders a path in travel direction: from `from` to `to` for a forward
+  // search, from `to` to `from` for a backward one (osr reconstruct,
+  // same_stretch_path, try_direct). Its first polyline point is then the
+  // projection of the start position onto its matched way, its last point
+  // that of the end position (get_node_candidate_path starts at the
+  // projection; the same-way stretch runs projection to projection; the short
+  // direct path is position to position).
+  auto const fwd = dir == osr::direction::kForward;
+  auto const& start = fwd ? from : to;
+  auto const& end = fwd ? to : from;
+  auto const& first = p.segments_.front().polyline_.front();
+  auto const& last = p.segments_.back().polyline_.back();
+  out.approach_m_ = fault == fault_t::kWrongEnd
+                        ? geo::distance(start, last) + geo::distance(end, first)
+                        : geo::distance(start, first) + geo::distance(end, last);
   return out;
 }
 
@@ -140,7 +173,8 @@ std::vector<std::vector<point_connector>> compute_connectors(
     osr_parameters const& params,
     unsigned const n_threads,
     std::chrono::steady_clock::time_point const deadline,
-    std::vector<std::vector<walk_length>>* const lengths) {
+    std::vector<std::vector<walk_length>>* const lengths,
+    bool const with_approach) {
   auto results = std::vector<std::vector<n::routing::offset>>(points.size());
   auto raw_lengths = std::vector<std::vector<walk_length>>(
       lengths != nullptr ? points.size() : 0U);
@@ -186,9 +220,33 @@ std::vector<std::vector<point_connector>> compute_connectors(
             }
           },
           points[i]);
+      // get_offsets returns the walking offsets first, one per location the
+      // walk reached (the entries of the searches' dest_idx_), and then, for a
+      // tt_location start, zero-cost offsets to equivalent / meta stops. A
+      // location can be in both groups; the walk's path must only be attached
+      // to the walking offset.
+      auto n_walk = std::size_t{0U};
+      for (auto const& s : side.searches_) {
+        n_walk += s.dest_idx_.size();
+      }
+      if (n_walk > results[i].size()) {
+        throw std::runtime_error(
+            fmt::format("point {}: {} walks but {} offsets", i, n_walk,
+                        results[i].size()));
+      }
       auto& li = raw_lengths[i];
       li.reserve(results[i].size());
-      for (auto const& o : results[i]) {
+      for (auto k = std::size_t{0U}; k != results[i].size(); ++k) {
+        auto const& o = results[i][k];
+        if (k >= n_walk) {
+          if (o.duration().count() != 0) {
+            throw std::runtime_error(fmt::format(
+                "point {}: non-walking offset to location {} with {} min", i,
+                to_idx(o.target()), o.duration().count()));
+          }
+          li.push_back(walk_length{});
+          continue;
+        }
         auto const target = o.target();
         auto found = false;
         for (auto& s : side.searches_) {
@@ -202,20 +260,25 @@ std::vector<std::vector<point_connector>> compute_connectors(
                 "point {}: no path to reconstruct for location {}", i,
                 to_idx(target)));
           }
+          // Provenance: the rebuilt path must be the one whose duration gave
+          // this offset's minutes (as in get_offsets).
+          auto const minutes = static_cast<std::int64_t>(std::ceil(
+              static_cast<double>(p->duration_.count()) / 60.0));
+          if (minutes != o.duration().count()) {
+            throw std::runtime_error(fmt::format(
+                "point {}: location {}: rebuilt path gives {} min, offset {}",
+                i, to_idx(target), minutes, o.duration().count()));
+          }
           li.push_back(path_length(*p, point_pos,
-                                   r.tt_->locations_.coordinates_[target]));
+                                   r.tt_->locations_.coordinates_[target], dir,
+                                   with_approach));
           found = true;
           break;
         }
         if (!found) {
-          // Zero-cost offsets without a walk (equivalent / meta stops of a
-          // tt_location start).
-          if (o.duration().count() != 0) {
-            throw std::runtime_error(fmt::format(
-                "point {}: walking offset to location {} without a search", i,
-                to_idx(target)));
-          }
-          li.push_back(walk_length{});
+          throw std::runtime_error(fmt::format(
+              "point {}: walking offset to location {} without a search", i,
+              to_idx(target)));
         }
       }
     }
@@ -326,7 +389,8 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     double const radius_m,
     double const max_matching_distance,
     osr_parameters const& params,
-    std::vector<walk_length>& lengths) {
+    std::vector<walk_length>& lengths,
+    bool const with_approach) {
   lengths.clear();
   auto out = std::vector<std::pair<std::uint32_t, std::uint16_t>>{};
   auto cand = std::vector<std::uint32_t>{};
@@ -340,6 +404,23 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
   if (many.empty()) {
     return out;
   }
+  // The limits motis::ep::one_to_many_direct enforces, with its exceptions.
+  auto const max_many = r.config_.get_limits().onetomany_max_many_;
+  auto const max_direct_time_limit =
+      r.config_.get_limits().street_routing_max_direct_seconds_;
+  utl::verify<net::too_many_exception>(
+      many.size() <= max_many,
+      "number of many locations too high ({} > {}). The server admin can "
+      "change this limit in config.yml with 'onetomany_max_many'. "
+      "See documentation for details.",
+      many.size(), max_many);
+  utl::verify<net::too_many_exception>(
+      max_seconds <= max_direct_time_limit,
+      "maximun travel time too high ({} > {}). The server admin can "
+      "change this limit in config.yml with "
+      "'street_routing_max_direct_seconds'. "
+      "See documentation for details.",
+      max_seconds, max_direct_time_limit);
   // The search of motis::ep::one_to_many_direct (WALK, FOOT, no elevation
   // costs, forward) with every found path reconstructed.
   auto const profile =
@@ -358,7 +439,8 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
           cand[k], static_cast<std::uint16_t>(std::ceil(
                        static_cast<double>(paths[k]->duration_.count()) /
                        60.0)));
-      lengths.push_back(path_length(*paths[k], origin, dests[cand[k]]));
+      lengths.push_back(path_length(*paths[k], origin, dests[cand[k]],
+                                    osr::direction::kForward, with_approach));
     }
   }
   return out;
