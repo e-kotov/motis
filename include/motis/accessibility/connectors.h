@@ -9,6 +9,7 @@
 
 #include "geo/latlng.h"
 
+#include "osr/routing/path.h"
 #include "osr/routing/profile.h"
 
 #include "motis/osr/parameters.h"
@@ -78,6 +79,24 @@ struct deadline_exceeded : std::runtime_error {
   std::size_t done_, total_;
 };
 
+// Length of one walk, from the OSR path that gave its duration.
+// `network_m_` is the path's own distance (osr::path::dist_): along the street
+// network only. `approach_m_` is the straight-line stretch from the query
+// position to its projection onto the matched way, summed over both ends; OSR
+// counts it in the duration but not in `dist_`.
+struct walk_length {
+  double network_m_{0.0};
+  double approach_m_{0.0};
+};
+
+// Walk length of a reconstructed path between positions `a` and `b`.
+walk_length path_length(osr::path const&, geo::latlng const& a,
+                        geo::latlng const& b);
+
+// As above, plus (when `lengths` is not null) the walk length of every
+// returned connector, in the same order: the path to that location is rebuilt
+// from the point's search after the search ends. Without `lengths` the work
+// and the result are exactly those of the stock search.
 std::vector<std::vector<point_connector>> compute_connectors(
     ep::routing const&,
     std::span<place_t const> points,
@@ -87,7 +106,8 @@ std::vector<std::vector<point_connector>> compute_connectors(
     osr_parameters const&,
     unsigned n_threads,
     std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::time_point::max());
+        std::chrono::steady_clock::time_point::max(),
+    std::vector<std::vector<walk_length>>* lengths = nullptr);
 
 // Direct walks from `origin` to every destination within `radius_m`
 // straight-line distance: stock motis::ep::one_to_many_direct (WALK, FOOT),
@@ -101,5 +121,18 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     double radius_m,
     double max_matching_distance,
     osr_parameters const&);
+
+// The same direct walks with the walk length of each returned pair (same
+// order). Runs the same OSR one-to-many search with path reconstruction on;
+// durations, and so the minutes, are those of compute_direct.
+std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
+    ep::routing const&,
+    geo::latlng const& origin,
+    std::span<geo::latlng const> dests,
+    double max_seconds,
+    double radius_m,
+    double max_matching_distance,
+    osr_parameters const&,
+    std::vector<walk_length>& lengths);
 
 }  // namespace motis::accessibility

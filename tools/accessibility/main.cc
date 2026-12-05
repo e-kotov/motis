@@ -406,7 +406,9 @@ std::vector<geo::latlng> read_points(fs::path const& p) {
   return out;
 }
 
-// Connector CSV: point,stop,minutes (point index, nigiri location index).
+// Connector CSV: point,stop,minutes (point index, nigiri location index),
+// optionally with a fourth `metres` column (written by --walk-metres), which
+// is read past and not used.
 
 std::vector<connector> read_connectors(fs::path const& p) {
   auto in = std::ifstream{p};
@@ -418,9 +420,12 @@ std::vector<connector> read_connectors(fs::path const& p) {
   if (!line.empty() && line.back() == '\r') {
     line.pop_back();
   }
-  if (line != "point,stop,minutes") {
-    throw std::runtime_error(
-        fmt::format("{}: expected header point,stop,minutes", p.string()));
+  auto const n_cols = line == "point,stop,minutes"          ? 3U
+                      : line == "point,stop,minutes,metres" ? 4U
+                                                            : 0U;
+  if (n_cols == 0U) {
+    throw std::runtime_error(fmt::format(
+        "{}: expected header point,stop,minutes[,metres]", p.string()));
   }
   auto out = std::vector<connector>{};
   while (std::getline(in, line)) {
@@ -431,7 +436,7 @@ std::vector<connector> read_connectors(fs::path const& p) {
       continue;
     }
     auto const parts = split(line, ',');
-    if (parts.size() != 3U) {
+    if (parts.size() != n_cols) {
       throw std::runtime_error(fmt::format("bad connector line '{}'", line));
     }
     auto const minutes = parse_num<std::uint16_t>(parts[2]);
@@ -471,6 +476,60 @@ motis::osr_parameters walk_params(args const& a) {
   p.pedestrian_speed_ = static_cast<float>(
       a.num("pedestrian-speed", motis::osr_parameters::kFootSpeed));
   return p;
+}
+
+// --walk-metres [full|network]: add a `metres` column (whole metres, at most
+// 65535) with the length of each walk's OSR path. `full` (the default when the
+// flag has no value) includes the straight-line stretch from each query
+// position to the street it is matched to; `network` is the path along the
+// streets only (osr::path::dist_). Without the flag nothing changes.
+enum class walk_metres_mode { kOff, kNetwork, kFull };
+
+walk_metres_mode get_walk_metres(args const& a) {
+  if (!a.has("walk-metres")) {
+    return walk_metres_mode::kOff;
+  }
+  auto const v = a.str("walk-metres");
+  if (v == "1" || v == "full") {
+    return walk_metres_mode::kFull;
+  }
+  if (v == "network") {
+    return walk_metres_mode::kNetwork;
+  }
+  throw std::runtime_error("--walk-metres must be full|network");
+}
+
+struct walk_metres_stats {
+  void add(macc::walk_length const& l) {
+    network_m_ += l.network_m_;
+    approach_m_ += l.approach_m_;
+    max_approach_m_ = std::max(max_approach_m_, l.approach_m_);
+  }
+  double network_m_{0.0}, approach_m_{0.0}, max_approach_m_{0.0};
+  std::size_t overflow_{0U};
+};
+
+std::uint16_t to_metres(macc::walk_length const& l,
+                        walk_metres_mode const mode,
+                        walk_metres_stats& s) {
+  s.add(l);
+  auto const m = std::round(mode == walk_metres_mode::kFull
+                                ? l.network_m_ + l.approach_m_
+                                : l.network_m_);
+  if (m > 65535.0) {
+    ++s.overflow_;
+    return 65535U;
+  }
+  return static_cast<std::uint16_t>(m);
+}
+
+char const* walk_metres_name(walk_metres_mode const m) {
+  switch (m) {
+    case walk_metres_mode::kOff: return "off";
+    case walk_metres_mode::kNetwork: return "network";
+    case walk_metres_mode::kFull: return "full";
+  }
+  return "?";
 }
 
 // ---------------------------------------------------------------- stops
@@ -982,26 +1041,51 @@ int cmd_connectors(args const& a) {
   auto const params = walk_params(a);
   auto const n_threads =
       static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
+  auto const metres = get_walk_metres(a);
   auto const out_path = a.str("out");
   a.check_all_used();
 
   auto const t = clock_t_::now();
+  auto lengths = std::vector<std::vector<macc::walk_length>>{};
   auto const results = macc::compute_connectors(
-      *r, points, dir, max, max_matching, params, std::max(1U, n_threads));
+      *r, points, dir, max, max_matching, params, std::max(1U, n_threads),
+      std::chrono::steady_clock::time_point::max(),
+      metres == walk_metres_mode::kOff ? nullptr : &lengths);
   auto out = std::ofstream{out_path};
-  out << "point,stop,minutes\n";
   auto n = std::size_t{0U};
+  if (metres == walk_metres_mode::kOff) {
+    out << "point,stop,minutes\n";
+    for (auto i = 0U; i != points.size(); ++i) {
+      for (auto const& c : results[i]) {
+        out << i << ',' << c.stop_ << ',' << c.minutes_ << '\n';
+        ++n;
+      }
+    }
+    fmt::println(stderr,
+                 "connectors: dir={} points={} connectors={} load_ms={:.1f} "
+                 "compute_ms={:.1f} peak_rss_kb={}",
+                 dir_str, points.size(), n, l.load_ms_, ms_since(t),
+                 peak_rss_kb());
+    return 0;
+  }
+  auto s = walk_metres_stats{};
+  out << "point,stop,minutes,metres\n";
   for (auto i = 0U; i != points.size(); ++i) {
-    for (auto const& c : results[i]) {
-      out << i << ',' << c.stop_ << ',' << c.minutes_ << '\n';
+    for (auto j = std::size_t{0U}; j != results[i].size(); ++j) {
+      auto const& c = results[i][j];
+      out << i << ',' << c.stop_ << ',' << c.minutes_ << ','
+          << to_metres(lengths[i][j], metres, s) << '\n';
       ++n;
     }
   }
   fmt::println(stderr,
                "connectors: dir={} points={} connectors={} load_ms={:.1f} "
-               "compute_ms={:.1f} peak_rss_kb={}",
+               "compute_ms={:.1f} peak_rss_kb={} walk_metres={} "
+               "network_m_sum={:.0f} approach_m_sum={:.0f} "
+               "approach_m_max={:.1f} metres_overflow={}",
                dir_str, points.size(), n, l.load_ms_, ms_since(t),
-               peak_rss_kb());
+               peak_rss_kb(), walk_metres_name(metres), s.network_m_, s.approach_m_,
+               s.max_approach_m_, s.overflow_);
   return 0;
 }
 
@@ -1020,6 +1104,7 @@ int cmd_direct(args const& a) {
   auto const params = walk_params(a);
   auto const n_threads =
       static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
+  auto const metres = get_walk_metres(a);
   auto const out_path = a.str("out");
   a.check_all_used();
 
@@ -1027,11 +1112,19 @@ int cmd_direct(args const& a) {
   auto results =
       std::vector<std::vector<std::pair<std::uint32_t, std::uint16_t>>>(
           origins.size());
+  auto lengths = std::vector<std::vector<macc::walk_length>>(
+      metres == walk_metres_mode::kOff ? 0U : origins.size());
   auto next = std::atomic_size_t{0U};
   auto worker = [&]() {
     for (auto i = next++; i < origins.size(); i = next++) {
-      results[i] = macc::compute_direct(*r, origins[i], dests, max_seconds,
-                                        radius, max_matching, params);
+      if (metres == walk_metres_mode::kOff) {
+        results[i] = macc::compute_direct(*r, origins[i], dests, max_seconds,
+                                          radius, max_matching, params);
+      } else {
+        results[i] = macc::compute_direct(*r, origins[i], dests, max_seconds,
+                                          radius, max_matching, params,
+                                          lengths[i]);
+      }
     }
   };
   auto threads = std::vector<std::thread>{};
@@ -1042,16 +1135,38 @@ int cmd_direct(args const& a) {
     th.join();
   }
   auto out = std::ofstream{out_path};
-  out << "point,stop,minutes\n";  // "stop" column holds the destination index
   auto n = std::size_t{0U};
+  if (metres == walk_metres_mode::kOff) {
+    out << "point,stop,minutes\n";  // "stop" column holds the destination index
+    for (auto i = 0U; i != origins.size(); ++i) {
+      for (auto const& [d, m] : results[i]) {
+        out << i << ',' << d << ',' << m << '\n';
+        ++n;
+      }
+    }
+    fmt::println(stderr,
+                 "direct: origins={} dests={} pairs={} compute_ms={:.1f}",
+                 origins.size(), dests.size(), n, ms_since(t));
+    return 0;
+  }
+  auto s = walk_metres_stats{};
+  out << "point,stop,minutes,metres\n";
   for (auto i = 0U; i != origins.size(); ++i) {
-    for (auto const& [d, m] : results[i]) {
-      out << i << ',' << d << ',' << m << '\n';
+    for (auto j = std::size_t{0U}; j != results[i].size(); ++j) {
+      auto const& x = results[i][j];
+      out << i << ',' << x.first << ',' << x.second << ','
+          << to_metres(lengths[i][j], metres, s) << '\n';
       ++n;
     }
   }
-  fmt::println(stderr, "direct: origins={} dests={} pairs={} compute_ms={:.1f}",
-               origins.size(), dests.size(), n, ms_since(t));
+  fmt::println(stderr,
+               "direct: origins={} dests={} pairs={} compute_ms={:.1f} "
+               "peak_rss_kb={} walk_metres={} network_m_sum={:.0f} "
+               "approach_m_sum={:.0f} approach_m_max={:.1f} "
+               "metres_overflow={}",
+               origins.size(), dests.size(), n, ms_since(t), peak_rss_kb(),
+               walk_metres_name(metres), s.network_m_, s.approach_m_,
+               s.max_approach_m_, s.overflow_);
   return 0;
 }
 
