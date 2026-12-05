@@ -178,6 +178,8 @@ std::vector<std::vector<point_connector>> compute_connectors(
   auto results = std::vector<std::vector<n::routing::offset>>(points.size());
   auto raw_lengths = std::vector<std::vector<walk_length>>(
       lengths != nullptr ? points.size() : 0U);
+  auto n_walks =
+      std::vector<std::size_t>(lengths != nullptr ? points.size() : 0U);
   auto next = std::atomic_size_t{0U};
   auto done = std::atomic_size_t{0U};
   auto late = std::atomic_bool{false};
@@ -234,6 +236,7 @@ std::vector<std::vector<point_connector>> compute_connectors(
             fmt::format("point {}: {} walks but {} offsets", i, n_walk,
                         results[i].size()));
       }
+      n_walks[i] = n_walk;
       auto& li = raw_lengths[i];
       li.reserve(results[i].size());
       for (auto k = std::size_t{0U}; k != results[i].size(); ++k) {
@@ -320,16 +323,20 @@ std::vector<std::vector<point_connector>> compute_connectors(
       continue;
     }
     // Same order and selection through an index permutation, carrying each
-    // offset's walk length along. std::sort is not stable, so equal (target,
-    // duration) keys are ordered by their original position; any of them is
-    // the kept one in the stock order too, and they share target and minutes.
+    // offset's walk length along. Equal (target, minutes) keys put a zero-cost
+    // equivalent-stop offset (index >= n_walk) before a walk that also takes
+    // zero minutes, so the location is reached without walking and keeps zero
+    // metres; the table's (target, minutes) are the same either way.
+    auto const n_walk = n_walks[i];
     auto idx = std::vector<std::uint32_t>(sorted.size());
     for (auto k = 0U; k != idx.size(); ++k) {
       idx[k] = k;
     }
     std::sort(begin(idx), end(idx), [&](auto const x, auto const y) {
-      return std::tuple{to_idx(sorted[x].target()), sorted[x].duration(), x} <
-             std::tuple{to_idx(sorted[y].target()), sorted[y].duration(), y};
+      return std::tuple{to_idx(sorted[x].target()), sorted[x].duration(),
+                        x < n_walk, x} <
+             std::tuple{to_idx(sorted[y].target()), sorted[y].duration(),
+                        y < n_walk, y};
     });
     auto last = std::numeric_limits<std::uint32_t>::max();
     for (auto const k : idx) {

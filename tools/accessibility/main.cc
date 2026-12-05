@@ -2706,6 +2706,83 @@ int cmd_route(args const& a) {
   return 0;
 }
 
+// ------------------------------------------- walk-metres-selftest
+// Synthetic OSR paths where pairing each query position with the nearer path
+// end is wrong: `from` at 0 m and `to` at 20 m north, the projection of `from`
+// at 15 m and that of `to` at 5 m. In travel order the stretch is 15 + 15 m;
+// the cheaper pairing would give 5 + 5 m. Checked for a forward path
+// (from -> to) and a backward one (ordered to -> from), plus a short direct
+// path (no stretch) and a case where both pairings agree. Exit 0 iff all hold.
+int cmd_walk_metres_selftest(args const& a) {
+  a.check_all_used();
+  auto const north = [](geo::latlng const& p, double const m) {
+    return geo::latlng{p.lat_ + m / 111195.0, p.lng_};
+  };
+  auto const east = [](geo::latlng const& p, double const m) {
+    return geo::latlng{p.lat_, p.lng_ + m / (111195.0 * std::cos(p.lat_ *
+                                                                 3.14159265358979 /
+                                                                 180.0))};
+  };
+  auto const from = geo::latlng{52.0, 13.0};
+  auto const to = north(from, 20.0);
+  auto const pf = north(from, 15.0);  // projection of `from`
+  auto const pt = north(from, 5.0);   // projection of `to`
+  auto const x = east(pf, 100.0);
+  auto const y = east(pt, 100.0);
+  auto const seg = [](std::vector<geo::latlng> pl) {
+    auto s = osr::path::segment{};
+    s.polyline_ = geo::polyline{begin(pl), end(pl)};
+    return s;
+  };
+  auto const mk = [&](std::vector<std::vector<geo::latlng>> const& pls) {
+    auto p = osr::path{};
+    p.dist_ = 1000.0;
+    for (auto const& pl : pls) {
+      p.segments_.push_back(seg(pl));
+    }
+    return p;
+  };
+  auto const fwd = mk({{pf, x}, {x, y}, {y, pt}});
+  auto const bwd = mk({{pt, y}, {y, x}, {x, pf}});
+  auto const direct = mk({{from, to}});
+  auto const agree_to = north(from, 400.0);
+  auto const agree = mk({{north(from, 10.0), x}, {x, north(from, 390.0)}});
+  struct case_t {
+    char const* name_;
+    osr::path const* p_;
+    geo::latlng from_, to_;
+    osr::direction dir_;
+    double expected_;
+  };
+  auto const d = [](geo::latlng const& u, geo::latlng const& v) {
+    return geo::distance(u, v);
+  };
+  auto const cases = std::vector<case_t>{
+      {"forward crossing", &fwd, from, to, osr::direction::kForward,
+       d(from, pf) + d(to, pt)},
+      {"backward crossing", &bwd, from, to, osr::direction::kBackward,
+       d(from, pf) + d(to, pt)},
+      {"short direct", &direct, from, to, osr::direction::kForward, 0.0},
+      {"non-crossing", &agree, from, agree_to, osr::direction::kForward,
+       d(from, north(from, 10.0)) + d(agree_to, north(from, 390.0))}};
+  auto ok = true;
+  for (auto const& c : cases) {
+#ifdef MOTIS_ACC_WALK_METRES_OLD_API
+    auto const l = macc::path_length(*c.p_, c.from_, c.to_);
+#else
+    auto const l = macc::path_length(*c.p_, c.from_, c.to_, c.dir_, true);
+#endif
+    auto const good = std::abs(l.approach_m_ - c.expected_) < 0.01 &&
+                      std::abs(l.network_m_ - 1000.0) < 1e-9;
+    ok = ok && good;
+    fmt::println("{}: approach {:.3f} m, expected {:.3f} m, network {:.1f} m: {}",
+                 c.name_, l.approach_m_, c.expected_, l.network_m_,
+                 good ? "ok" : "FAIL");
+  }
+  fmt::println("walk-metres-selftest: {}", ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int ac, char** av) {
@@ -2732,6 +2809,8 @@ int main(int ac, char** av) {
       return cmd_r5r_reduce(a);
     } else if (cmd == "r5r-selftest") {
       return cmd_r5r_selftest(a);
+    } else if (cmd == "walk-metres-selftest") {
+      return cmd_walk_metres_selftest(a);
     } else if (cmd == "journeys-decode") {
       return cmd_journeys_decode(a);
     } else if (cmd == "stream-decode") {
