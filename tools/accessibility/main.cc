@@ -50,6 +50,8 @@
 
 #include "geo/latlng.h"
 
+#include "direct_candidates.h"
+
 #include "osr/location.h"
 #include "osr/routing/profile.h"
 
@@ -1119,19 +1121,19 @@ int cmd_direct(args const& a) {
   a.check_all_used();
 
   auto const t = clock_t_::now();
+  auto const candidate_index =
+      motis::accessibility::direct_candidate_index{dests, radius};
   auto results =
       std::vector<std::vector<std::pair<std::uint32_t, std::uint16_t>>>(
           origins.size());
   auto next = std::atomic_size_t{0U};
   auto worker = [&]() {
     for (auto i = next++; i < origins.size(); i = next++) {
-      auto cand = std::vector<std::uint32_t>{};
+      auto const cand = candidate_index.select(origins[i]);
       auto many = std::vector<osr::location>{};
-      for (auto j = 0U; j != dests.size(); ++j) {
-        if (geo::distance(origins[i], dests[j]) <= radius) {
-          cand.push_back(j);
-          many.push_back(osr::location{dests[j], osr::kNoLevel});
-        }
+      many.reserve(cand.size());
+      for (auto const j : cand) {
+        many.emplace_back(dests[j], osr::kNoLevel);
       }
       if (many.empty()) {
         continue;
@@ -1145,7 +1147,7 @@ int cmd_direct(args const& a) {
       for (auto k = 0U; k != res.size(); ++k) {
         if (res[k].duration_.has_value()) {
           results[i].emplace_back(
-              cand[k],
+              static_cast<std::uint32_t>(cand[k]),
               static_cast<std::uint16_t>(std::ceil(*res[k].duration_ / 60.0)));
         }
       }
