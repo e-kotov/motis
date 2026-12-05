@@ -25,6 +25,7 @@
 #include <mutex>
 #include <numbers>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1464,14 +1465,16 @@ struct r5r_output {
              std::vector<int> cutoffs_min,
              std::string const& decay_spec,
              std::vector<std::vector<double>> opportunities,
-             std::vector<std::string> opportunity_names)
+             std::vector<std::string> opportunity_names,
+             bool const write_ttm = true)
       : n_dests_{n_dests},
         n_deps_{n_deps},
         percentiles_{std::move(percentiles)},
         cutoffs_min_{std::move(cutoffs_min)},
         decay_{r5::decay::parse(decay_spec)},
         opportunities_{std::move(opportunities)},
-        opportunity_names_{std::move(opportunity_names)} {
+        opportunity_names_{std::move(opportunity_names)},
+        write_ttm_{write_ttm} {
     for (auto const pc : percentiles_) {
       pct_idx_.push_back(r5::percentile_index(static_cast<int>(n_deps_), pc));
     }
@@ -1479,14 +1482,17 @@ struct r5r_output {
       zero_points_.push_back(decay_.reaches_zero_at(c * 60));
     }
     fs::create_directories(dir);
-    ttm_.open(dir / "ttm.bin", std::ios::binary);
-    ttm_.write("VRR5TTM1", 8);
-    auto const hdr = std::array<std::uint32_t, 4>{
-        1U, n_dests_, static_cast<std::uint32_t>(percentiles_.size()), n_deps_};
-    ttm_.write(reinterpret_cast<char const*>(hdr.data()), sizeof(hdr));
-    for (auto const pc : percentiles_) {
-      auto const d = static_cast<double>(pc);
-      ttm_.write(reinterpret_cast<char const*>(&d), sizeof(d));
+    if (write_ttm_) {
+      ttm_.open(dir / "ttm.bin", std::ios::binary);
+      ttm_.write("VRR5TTM1", 8);
+      auto const hdr = std::array<std::uint32_t, 4>{
+          1U, n_dests_, static_cast<std::uint32_t>(percentiles_.size()),
+          n_deps_};
+      ttm_.write(reinterpret_cast<char const*>(hdr.data()), sizeof(hdr));
+      for (auto const pc : percentiles_) {
+        auto const d = static_cast<double>(pc);
+        ttm_.write(reinterpret_cast<char const*>(&d), sizeof(d));
+      }
     }
     acc_.open(dir / "accessibility.csv");
     acc_ << "origin,opportunity,percentile,cutoff,accessibility\n";
@@ -1541,6 +1547,22 @@ struct r5r_output {
         }
       }
     }
+    auto const lines = rows(o, acc);
+    auto const lock = std::lock_guard{mutex_};
+    if (write_ttm_) {
+      ttm_.write(reinterpret_cast<char const*>(&o), sizeof(o));
+      ttm_.write(
+          reinterpret_cast<char const*>(ttm.data()),
+          static_cast<std::streamsize>(ttm.size() * sizeof(std::uint16_t)));
+    }
+    acc_ << lines;
+  }
+
+  // accessibility.csv rows of one origin; acc[(opportunity * n_percentiles +
+  // percentile) * n_cutoffs + cutoff]
+  std::string rows(std::uint32_t const o,
+                   std::vector<double> const& acc) const {
+    auto const n_p = percentiles_.size();
     auto lines = std::string{};
     for (auto oi = 0U; oi != opportunities_.size(); ++oi) {
       for (auto pi = 0U; pi != n_p; ++pi) {
@@ -1552,18 +1574,26 @@ struct r5r_output {
         }
       }
     }
+    return lines;
+  }
+
+  // Accessibility computed elsewhere (--cutoff-masks); accessibility.csv only.
+  void accessibility_rows(std::uint32_t const o,
+                          std::vector<double> const& acc) {
+    if (write_ttm_) {
+      throw std::runtime_error("accessibility_rows: no travel-time matrix");
+    }
+    auto const lines = rows(o, acc);
     auto const lock = std::lock_guard{mutex_};
-    ttm_.write(reinterpret_cast<char const*>(&o), sizeof(o));
-    ttm_.write(
-        reinterpret_cast<char const*>(ttm.data()),
-        static_cast<std::streamsize>(ttm.size() * sizeof(std::uint16_t)));
     acc_ << lines;
   }
 
   void close() {
-    ttm_.close();
+    if (write_ttm_) {
+      ttm_.close();
+    }
     acc_.close();
-    if (!ttm_ || !acc_) {
+    if ((write_ttm_ && !ttm_) || !acc_) {
       throw std::runtime_error("r5r write failed");
     }
   }
@@ -1573,10 +1603,298 @@ struct r5r_output {
   r5::decay decay_;
   std::vector<std::vector<double>> opportunities_;
   std::vector<std::string> opportunity_names_;
+  bool write_ttm_;
   std::vector<int> pct_idx_, zero_points_;
   std::ofstream ttm_, acc_;
   std::mutex mutex_;
 };
+
+// --------------------------------------- exact step accessibility, masks
+// --cutoff-masks: step-decay accessibility totals without a departure x
+// destination travel-time table. Per stop, before[t] is the set of departures
+// (bit i = departure i) that reach the stop in fewer than t minutes (prefix OR
+// over arrival minutes). A destination is reached by departure i in fewer than
+// cutoff minutes iff it is via a stop s with egress e and that departure is in
+// before_s[cutoff - e], or a direct walk shorter than the cutoff exists (all
+// departures). Times are capped at the travel cap (unreached beyond it), so
+// cutoffs act as min(cutoff, cap + 1). Percentile p (index k of the sorted
+// times, unreached counting as later than everything) is below the cutoff iff
+// more than k departures are. Each total sums the opportunities in ascending
+// destination order, the order r5r_output uses, so the doubles are identical.
+// Work per egress connector is O(cutoffs) instead of O(departures).
+namespace cutoff_masks {
+
+constexpr auto kMaxDepartures = 128U;
+
+struct mask {
+  std::uint64_t w_[2]{};
+  void set(std::uint32_t const i) {
+    w_[i / 64U] |= std::uint64_t{1U} << (i % 64U);
+  }
+  mask& operator|=(mask const& o) {
+    w_[0] |= o.w_[0];
+    w_[1] |= o.w_[1];
+    return *this;
+  }
+  int count() const { return std::popcount(w_[0]) + std::popcount(w_[1]); }
+};
+
+mask all_departures(std::uint32_t const n) {
+  auto m = mask{};
+  for (auto i = 0U; i != n; ++i) {
+    m.set(i);
+  }
+  return m;
+}
+
+// stop_times: n_stops x n_deps (stop-major), minutes from the departure to the
+// stop (unreached: `unreachable`); egress: keyed by stop, with connectors
+// sorted by minutes. Direct connectors are keyed by origin. The masks buffer
+// holds n_cutoffs x n_dests entries. Returns
+// acc[(opportunity * n_percentiles + percentile) * n_cutoffs +
+// cutoff].
+template <typename T>
+std::vector<double> step_accessibility(
+    T const* stop_times,
+    T const unreachable,
+    std::size_t const n_stops,
+    std::uint32_t const n_deps,
+    csr const& egress,
+    csr const& direct,
+    std::uint32_t const origin,
+    std::uint32_t const n_dests,
+    int const cap,
+    std::vector<int> const& cutoffs_min,
+    std::vector<int> const& pct_idx,
+    std::vector<std::vector<double>> const& opportunities,
+    std::vector<mask>& masks) {
+  auto const n_c = cutoffs_min.size();
+  auto acc =
+      std::vector<double>(opportunities.size() * pct_idx.size() * n_c, 0.0);
+  if (n_dests == 0U || n_c == 0U) {
+    return acc;
+  }
+  auto limits = std::vector<int>{};
+  for (auto const c : cutoffs_min) {
+    limits.push_back(std::min(c, cap + 1));
+  }
+  auto const max_limit = static_cast<std::size_t>(limits.back());
+  masks.assign(n_c * n_dests, mask{});
+  auto before = std::array<mask, 242>{};  // cutoffs <= 240, so indices <= 241
+  for (auto s = std::size_t{0U}; s != n_stops; ++s) {
+    auto const e_begin = egress.begin_[s];
+    auto const e_end = egress.begin_[s + 1U];
+    if (e_begin == e_end) {
+      continue;
+    }
+    std::fill_n(begin(before), max_limit + 1U, mask{});
+    auto const* times = stop_times + s * n_deps;
+    auto earliest = max_limit;
+    for (auto di = 0U; di != n_deps; ++di) {
+      auto const m = static_cast<std::size_t>(times[di]);
+      if (times[di] != unreachable && m < max_limit) {
+        before[m + 1U].set(di);
+        earliest = std::min(earliest, m);
+      }
+    }
+    if (earliest == max_limit) {
+      continue;
+    }
+    for (auto t = earliest + 1U; t <= max_limit; ++t) {
+      before[t] |= before[t - 1U];
+    }
+    for (auto ci = 0U; ci != n_c; ++ci) {
+      auto* row = masks.data() + ci * n_dests;
+      for (auto j = e_begin; j != e_end; ++j) {
+        auto const remaining =
+            limits[ci] - static_cast<int>(egress.minutes_[j]);
+        // The cutoff is exclusive. No departure reaches the stop before
+        // this threshold, and the remaining connectors are at least as long.
+        if (remaining <= static_cast<int>(earliest)) {
+          break;
+        }
+        row[egress.value_[j]] |= before[static_cast<std::size_t>(remaining)];
+      }
+    }
+  }
+  auto const all = all_departures(n_deps);
+  for (auto j = direct.begin_[origin]; j != direct.begin_[origin + 1U]; ++j) {
+    for (auto ci = 0U; ci != n_c; ++ci) {
+      if (static_cast<int>(direct.minutes_[j]) < limits[ci]) {
+        masks[ci * n_dests + direct.value_[j]] = all;
+      }
+    }
+  }
+  auto const n_p = pct_idx.size();
+  for (auto ci = 0U; ci != n_c; ++ci) {
+    auto const* row = masks.data() + ci * n_dests;
+    for (auto d = 0U; d != n_dests; ++d) {
+      auto const reach = row[d].count();
+      for (auto pi = 0U; pi != n_p; ++pi) {
+        if (reach <= pct_idx[pi]) {
+          break;  // percentile indices ascend
+        }
+        for (auto oi = 0U; oi != opportunities.size(); ++oi) {
+          auto const count = opportunities[oi][d];
+          if (count > 0) {
+            acc[(oi * n_p + pi) * n_c + ci] += count;
+          }
+        }
+      }
+    }
+  }
+  return acc;
+}
+
+}  // namespace cutoff_masks
+
+// --cutoff-masks against a hand-computed case and, on random cases, against
+// the sort path of r5r_output (route's semantics: direct walk and stop + egress
+// within the cap, earliest wins). Both write accessibility.csv through
+// r5r_output, which must be byte-identical. Returns {checked, failures}.
+std::pair<int, int> cutoff_masks_selftest(fs::path const& dir) {
+  constexpr auto kU = std::uint16_t{0xFFFFU};
+  auto checked = 0;
+  auto failures = 0;
+  auto masks = std::vector<cutoff_masks::mask>{};
+  {  // 2 stops, 4 departures, 3 destinations, cap 10
+    auto const st = std::vector<std::uint16_t>{8, 9, kU, 10, 8, kU, 8, kU};
+    auto egress = csr{};
+    egress.begin_ = {0U, 2U, 3U};
+    egress.value_ = {0U, 1U, 0U};
+    egress.minutes_ = {1U, 2U, 1U};
+    auto direct = csr{};
+    direct.begin_ = {0U, 2U};
+    direct.value_ = {1U, 2U};
+    direct.minutes_ = {10U, 11U};
+    auto const got = cutoff_masks::step_accessibility(
+        st.data(), kU, 2U, 4U, egress, direct, 0U, 3U, 10, {9, 10, 11, 20},
+        {0, 1, 2, 3}, {{2.0, 3.0, 5.0}}, masks);
+    auto const expected =
+        std::vector<double>{0, 2, 5, 5, 0, 2, 5, 5, 0, 0, 5, 5, 0, 0, 3, 3};
+    ++checked;
+    if (got != expected) {
+      ++failures;
+      fmt::println("cutoff-masks known answer: got {} expected {}", got,
+                   expected);
+    }
+  }
+  auto rng = std::mt19937{20261125U};
+  auto const uni = [&](int const lo, int const hi) {
+    return std::uniform_int_distribution<int>{lo, hi}(rng);
+  };
+  auto const increasing = [&](int const lo, int const hi, int const n) {
+    auto v = std::vector<int>{};
+    for (auto x = lo; x <= hi; ++x) {
+      v.push_back(x);
+    }
+    std::shuffle(begin(v), end(v), rng);
+    v.resize(static_cast<std::size_t>(std::min(n, hi - lo + 1)));
+    std::sort(begin(v), end(v));
+    return v;
+  };
+  auto const read = [](fs::path const& p) {
+    auto in = std::ifstream{p, std::ios::binary};
+    return std::string{std::istreambuf_iterator<char>(in),
+                       std::istreambuf_iterator<char>()};
+  };
+  for (auto const n_deps : {1U, 2U, 7U, 63U, 64U, 65U, 120U, 127U, 128U}) {
+    for (auto rep = 0; rep != 60; ++rep) {
+      auto const cap = std::vector<int>{3, 10, 30, 120, 200}[rep % 5];
+      auto const n_stops = static_cast<std::size_t>(uni(1, 6));
+      auto const n_dests = static_cast<std::uint32_t>(uni(1, 8));
+      auto st = std::vector<std::uint16_t>(n_stops * n_deps, kU);
+      for (auto& t : st) {
+        if (uni(0, 9) >= 3) {
+          t = static_cast<std::uint16_t>(uni(0, cap));
+        }
+      }
+      auto conn = std::vector<connector>{};
+      for (auto s = 0U; s != n_stops; ++s) {
+        for (auto k = uni(0, 3); k > 0; --k) {
+          conn.push_back(
+              {static_cast<std::uint32_t>(uni(0, n_dests - 1)), s,
+               static_cast<std::uint16_t>(uni(0, std::min(30, cap)))});
+        }
+      }
+      auto egress = csr::build(conn, n_stops, true);
+      egress.sort_by_minutes();
+      auto dconn = std::vector<connector>{};
+      for (auto k = uni(0, 3); k > 0; --k) {
+        dconn.push_back({0U, static_cast<std::uint32_t>(uni(0, n_dests - 1)),
+                         static_cast<std::uint16_t>(uni(0, cap + 3))});
+      }
+      auto const direct = csr::build(dconn, 1U, false);
+      // cutoffs around the cap and the egress range
+      auto cutoffs = increasing(1, std::min(240, cap + 3), uni(1, 6));
+      if (uni(0, 1) == 1 && cutoffs.back() < 240) {
+        cutoffs.push_back(uni(cutoffs.back() + 1, 240));
+      }
+      auto percentiles = increasing(1, 100, uni(1, 5));
+      auto opportunities =
+          std::vector<std::vector<double>>(static_cast<std::size_t>(uni(1, 2)));
+      for (auto& col : opportunities) {
+        for (auto d = 0U; d != n_dests; ++d) {
+          col.push_back(uni(0, 3) == 0 ? 0.0 : uni(1, 997) / 7.0);
+        }
+      }
+      auto names = std::vector<std::string>{};
+      for (auto i = 0U; i != opportunities.size(); ++i) {
+        names.push_back(fmt::format("c{}", i));
+      }
+      // sort path: per departure, earliest of direct walk and stop + egress
+      auto buf = std::vector<std::uint16_t>(
+          static_cast<std::size_t>(n_deps) * n_dests, kU);
+      for (auto di = 0U; di != n_deps; ++di) {
+        auto* row = buf.data() + static_cast<std::size_t>(di) * n_dests;
+        for (auto j = direct.begin_[0]; j != direct.begin_[1]; ++j) {
+          auto const m = direct.minutes_[j];
+          if (m <= cap && m < row[direct.value_[j]]) {
+            row[direct.value_[j]] = m;
+          }
+        }
+        for (auto s = 0U; s != n_stops; ++s) {
+          auto const t = st[s * n_deps + di];
+          if (t == kU) {
+            continue;
+          }
+          for (auto j = egress.begin_[s]; j != egress.begin_[s + 1U]; ++j) {
+            auto const total = t + egress.minutes_[j];
+            if (total <= cap && total < row[egress.value_[j]]) {
+              row[egress.value_[j]] = static_cast<std::uint16_t>(total);
+            }
+          }
+        }
+      }
+      auto sorted = r5r_output{dir / "masks-sort", n_dests, n_deps,
+                               percentiles,        cutoffs, "step",
+                               opportunities,      names,   false};
+      sorted.origin(0U, buf.data(), kU);
+      sorted.close();
+      auto masked = r5r_output{dir / "masks-mask", n_dests, n_deps,
+                               percentiles,        cutoffs, "step",
+                               opportunities,      names,   false};
+      masked.accessibility_rows(
+          0U, cutoff_masks::step_accessibility(
+                  st.data(), kU, n_stops, n_deps, egress, direct, 0U, n_dests,
+                  cap, cutoffs, masked.pct_idx_, opportunities, masks));
+      masked.close();
+      ++checked;
+      auto const a = read(dir / "masks-sort" / "accessibility.csv");
+      auto const b = read(dir / "masks-mask" / "accessibility.csv");
+      if (a != b) {
+        ++failures;
+        if (failures <= 3) {
+          fmt::println(
+              "cutoff-masks differ: departures={} cap={} cutoffs={} "
+              "percentiles={}\nsort:\n{}masks:\n{}",
+              n_deps, cap, cutoffs, percentiles, a, b);
+        }
+      }
+    }
+  }
+  return {checked, failures};
+}
 
 // r5r-selftest: hand-ranked boundaries. With N travel times that are a
 // permutation of 1..N minutes, percentile p is the value at rank ceil(p * N /
@@ -1624,9 +1942,12 @@ int cmd_r5r_selftest(args const& a) {
       }
     }
   }
-  fmt::println("{{\"r5r_selftest_checked\":{},\"failures\":{}}}", checked,
-               failures);
-  return failures == 0 ? 0 : 3;
+  auto const [mask_checked, mask_failures] = cutoff_masks_selftest(dir);
+  fmt::println(
+      "{{\"r5r_selftest_checked\":{},\"failures\":{},"
+      "\"cutoff_masks_checked\":{},\"cutoff_masks_failures\":{}}}",
+      checked, failures, mask_checked, mask_failures);
+  return failures == 0 && mask_failures == 0 ? 0 : 3;
 }
 
 // r5r-reduce: the same r5r-style outputs from a raw `route --out` stream (the
@@ -1688,6 +2009,10 @@ int cmd_r5r_reduce(args const& a) {
     decay_spec = a.str("decay", "step");
     opportunities = read_opportunities(a, n_dests);
   }
+  auto const no_ttm = a.has("r5r-no-ttm");
+  if (no_ttm && opportunities.values_.empty()) {
+    throw std::runtime_error("--r5r-no-ttm requires --opportunities");
+  }
   a.check_all_used();
   auto out = r5r_output{dir,
                         n_dests,
@@ -1696,7 +2021,8 @@ int cmd_r5r_reduce(args const& a) {
                         cutoffs_min,
                         decay_spec,
                         opportunities.values_,
-                        opportunities.names_};
+                        opportunities.names_,
+                        !no_ttm};
   auto const block = static_cast<std::size_t>(n_deps) * n_dests;
   // optional transfers (u8) and egress-stop (u32) blocks, read and discarded
   auto const extra =
@@ -2355,6 +2681,13 @@ int cmd_route(args const& a) {
   auto cutoffs_min = std::vector<int>{};
   auto opportunities = opportunity_data{};
   auto decay_spec = std::string{"step"};
+  // --r5r-no-ttm: accessibility.csv only (full-origin runs where ttm.bin, n
+  // origins x n destinations x n percentiles u16, would not fit)
+  auto const r5r_no_ttm = a.has("r5r-no-ttm");
+  if (r5r_no_ttm && (!emit_r5r || !a.has("opportunities"))) {
+    throw std::runtime_error(
+        "--r5r-no-ttm requires --r5r-out and --opportunities");
+  }
   if (emit_r5r) {
     percentiles = parse_strictly_increasing(a.str("percentiles", "50"), 1, 100,
                                             "percentiles");
@@ -2367,6 +2700,21 @@ int cmd_route(args const& a) {
   }
   if (emit_r5r) {
     r5::decay::parse(decay_spec);  // validate before routing
+  }
+  // --cutoff-masks: step-decay accessibility totals from departure masks
+  // (cutoff_masks::step_accessibility) instead of the departure x destination
+  // table and its per-destination sort; same values.
+  auto const cutoff_masks_on = a.has("cutoff-masks");
+  if (cutoff_masks_on &&
+      (!r5r_no_ttm || cutoffs_min.empty() || decay_spec != "step" ||
+       !out_path.empty() || with_transfers || with_via || target_stops ||
+       egress_stats || row_digest || dep_count > cutoff_masks::kMaxDepartures)) {
+    throw std::runtime_error(fmt::format(
+        "--cutoff-masks requires --r5r-out with --r5r-no-ttm, --opportunities, "
+        "--decay step, destinations as target, no --out / --with-transfers / "
+        "--with-egress-stop / --egress-stats / --row-digest, and at most {} "
+        "departures",
+        cutoff_masks::kMaxDepartures));
   }
 
   auto const t_conn = clock_t_::now();
@@ -2447,12 +2795,14 @@ int cmd_route(args const& a) {
   auto stats_mutex = std::mutex{};
   auto stats = egress_stats_t{};
   auto digest = row_digest_t{};
+  auto cutoff_mask_origins = std::atomic_uint64_t{0U};
   auto const t_route = clock_t_::now();
 
   auto r5r = std::optional<r5r_output>{};
   if (emit_r5r) {
     r5r.emplace(r5r_dir, n_dests, dep_count, percentiles, cutoffs_min,
-                decay_spec, opportunities.values_, opportunities.names_);
+                decay_spec, opportunities.values_, opportunities.names_,
+                !r5r_no_ttm);
   }
 
   // The travel-time buffer uses the narrowest record type (u8 for caps <= 253,
@@ -2466,7 +2816,12 @@ int cmd_route(args const& a) {
     auto range_out = n::routing::raptor_state{};
     constexpr auto kUnreachableT = std::numeric_limits<tt_t>::max();
     auto const block = static_cast<std::size_t>(dep_count) * n_dests;
-    auto tt_buf = std::vector<tt_t>(block);
+    auto tt_buf = std::vector<tt_t>(cutoff_masks_on ? 0U : block);
+    // --cutoff-masks: per stop and departure, minutes to the stop (stop-major)
+    auto stop_times = std::vector<tt_t>(
+        cutoff_masks_on ? static_cast<std::size_t>(tt.n_locations()) * dep_count
+                        : 0U);
+    auto masks = std::vector<cutoff_masks::mask>{};
     auto tr_buf = std::vector<std::uint8_t>(with_transfers ? block : 0U);
     auto via_buf = std::vector<std::uint32_t>(with_via ? block : 0U);
     auto st = egress_stats_t{};
@@ -2479,6 +2834,7 @@ int cmd_route(args const& a) {
       auto const o = origin_list[oi];
       auto const ti = clock_t_::now();
       std::fill(begin(tt_buf), end(tt_buf), kUnreachableT);
+      std::fill(begin(stop_times), end(stop_times), kUnreachableT);
       std::fill(begin(tr_buf), end(tr_buf), kUnreachable);
       std::fill(begin(via_buf), end(via_buf), kNoStop);
       my_init_ns += static_cast<std::uint64_t>(
@@ -2496,7 +2852,10 @@ int cmd_route(args const& a) {
       auto ra = std::optional<range_raptor_t>{};
       for (auto ii = 0U; ii != dep_count; ++ii) {
         auto const di = range ? dep_count - 1U - ii : ii;
-        auto* row_tt = tt_buf.data() + static_cast<std::size_t>(di) * n_dests;
+        auto* row_tt =
+            cutoff_masks_on
+                ? nullptr
+                : tt_buf.data() + static_cast<std::size_t>(di) * n_dests;
         auto* row_tr =
             with_transfers
                 ? tr_buf.data() + static_cast<std::size_t>(di) * n_dests
@@ -2504,8 +2863,9 @@ int cmd_route(args const& a) {
         auto* row_via =
             with_via ? via_buf.data() + static_cast<std::size_t>(di) * n_dests
                      : nullptr;
-        // Departure-independent direct walk (destinations only).
-        if (!target_stops) {
+        // Departure-independent direct walk (destinations only; with
+        // --cutoff-masks in the reduction).
+        if (!target_stops && !cutoff_masks_on) {
           for (auto j = direct.begin_[o]; j != direct.begin_[o + 1U]; ++j) {
             auto const d = direct.value_[j];
             auto const m = direct.minutes_[j];
@@ -2551,6 +2911,39 @@ int cmd_route(args const& a) {
                 .count());
         ++n_queries;
 
+        if (cutoff_masks_on) {
+          // The same per-stop arrival (rounds, cap) as the egress loop below,
+          // kept per departure; egress happens in the reduction.
+          auto const& arrivals = state.one_to_all_arrivals_;
+          auto const base_offset = static_cast<std::int64_t>(
+              (std::chrono::time_point_cast<n::i32_minutes>(
+                   std::chrono::round<std::chrono::days>(start_time)) -
+               start_time)
+                  .count());
+          for (auto s = 0U; s != tt.n_locations(); ++s) {
+            if (egress.begin_[s] == egress.begin_[s + 1U]) {
+              continue;
+            }
+            auto best = std::numeric_limits<std::int64_t>::max();
+            for (auto k = egress_round0 ? 0U : 1U; k <= max_transfers + 1U;
+                 ++k) {
+              auto const v = arrivals[k][s];
+              if (v != n::kInvalidDelta<n::direction::kForward>) {
+                best =
+                    std::min(best, base_offset + static_cast<std::int64_t>(v));
+              }
+            }
+            if (best >= 0 && best <= max_travel) {
+              stop_times[static_cast<std::size_t>(s) * dep_count + di] =
+                  static_cast<tt_t>(best);
+            }
+          }
+          reduce_ns += static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  clock_t_::now() - tr)
+                  .count());
+          continue;
+        }
         if (target_stops) {
           // Kernel output: fastest arrival at every location including round 0
           // (same as the stock /api/v6/one-to-all endpoint).
@@ -2655,7 +3048,14 @@ int cmd_route(args const& a) {
                 .count());
       }
       auto const tw = clock_t_::now();
-      if (emit_r5r) {
+      if (cutoff_masks_on) {
+        r5r->accessibility_rows(
+            o, cutoff_masks::step_accessibility(
+                   stop_times.data(), kUnreachableT, tt.n_locations(),
+                   dep_count, egress, direct, o, n_dests, max_travel,
+                   cutoffs_min, r5r->pct_idx_, opportunities.values_, masks));
+        ++cutoff_mask_origins;
+      } else if (emit_r5r) {
         r5r->origin(o, tt_buf.data(), kUnreachableT);
       }
       if (!discard && write_stream) {
@@ -2747,6 +3147,7 @@ int cmd_route(args const& a) {
       "\"peak_rss_kb\":{},\"n_locations\":{},\"reuse_state\":{},\"nigiri_"
       "reusable_one_to_all\":{},"
       "\"pin_threads\":{},\"allowed_cpus\":\"{}\",\"range\":{},"
+      "\"r5r_no_ttm\":{},\"cutoff_masks\":{},\"cutoff_mask_origins\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
       "finish_thread_ms\":{:.3f},\"row_init_thread_ms\":{:.3f},"
       "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}}}",
@@ -2756,7 +3157,8 @@ int cmd_route(args const& a) {
       conn_ms, route_ms, kernel_ns.load() / 1e6, reduce_ns.load() / 1e6,
       write_ns.load() / 1e6, peak_rss_kb(), tt.n_locations(), reuse_state,
       kHasReusableOneToAll<n::timetable>, pin_threads, fmt::join(cpus, " "),
-      range, reuse_init_ns.load() / 1e6, reuse_scan_ns.load() / 1e6,
+      range, r5r_no_ttm, cutoff_masks_on, cutoff_mask_origins.load(),
+      reuse_init_ns.load() / 1e6, reuse_scan_ns.load() / 1e6,
       reuse_finish_ns.load() / 1e6, init_ns.load() / 1e6, stream_encoding,
       bitmap_records.load(),
       row_digest ? fmt::format(",\"row_digest\":{{\"sum\":\"{:016x}\","
