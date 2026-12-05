@@ -1685,9 +1685,9 @@ int cmd_r5r_reduce(args const& a) {
 // departures reached (they stay valid: one can wait). The kept arrival rows
 // hold the best over this and all later departures; each departure gets a
 // finished copy (strict improvement over earlier rounds, its own cap) in `out`,
-// with exactly the layout one_to_all returns, so the readers below are
-// unchanged. Requires one Nigiri day base for the whole window (checked by the
-// caller).
+// with exactly the layout one_to_all returns for stop targets. Destination
+// targets need only the best arrival and its round for each stop. Requires one
+// Nigiri day base for the whole window (checked by the caller).
 using range_raptor_t = n::routing::raptor<n::direction::kForward,
                                           false,
                                           n::via_offset_t{0U},
@@ -1709,11 +1709,31 @@ void make_range_raptor(n::timetable const& tt,
              q.transfer_time_settings_, q.prf_idx_);
 }
 
+struct stop_arrival {
+  n::delta_t time_{n::kInvalidDelta<n::direction::kForward>};
+  std::uint8_t round_{0U};
+};
+
+stop_arrival best_stop_arrival(auto const& arrivals,
+                               std::size_t const stop,
+                               std::size_t const first_round,
+                               std::size_t const n_rounds) {
+  auto best = stop_arrival{};
+  for (auto k = first_round; k != n_rounds; ++k) {
+    auto const time = arrivals[k][stop];
+    if (time < best.time_) {
+      best = {time, static_cast<std::uint8_t>(k)};
+    }
+  }
+  return best;
+}
+
 void range_step(n::timetable const& tt,
                 n::routing::query const& q,
                 range_raptor_t& ra,
                 reuse_ctx const& c,
-                n::routing::raptor_state& out) {
+                n::routing::raptor_state& out,
+                std::vector<stop_arrival>& best_arrivals) {
   namespace r = n::routing;
   constexpr auto kInvalid = n::kInvalidDelta<n::direction::kForward>;
   auto const start_time = std::get<n::unixtime_t>(q.start_time_);
@@ -1736,6 +1756,15 @@ void range_step(n::timetable const& tt,
   auto const n_rows = static_cast<std::size_t>(q.max_transfers_) + 2U;
   auto const n_loc = static_cast<std::size_t>(tt.n_locations());
   auto const& acc = c.state_.one_to_all_arrivals_;
+  if (!best_arrivals.empty()) {
+    // Strict improvements keep the earliest round on ties. In particular,
+    // a round-zero arrival still suppresses later ties in transit-only mode.
+    for (auto s = std::size_t{0U}; s != n_loc; ++s) {
+      auto const best = best_stop_arrival(acc, s, 0U, n_rows);
+      best_arrivals[s] = best.time_ <= worst_at_dest ? best : stop_arrival{};
+    }
+    return;
+  }
   auto& fin = out.one_to_all_arrivals_;
   if (fin.n_rows_ != r::kMaxTransfers + 2U || fin.n_columns_ != n_loc) {
     fin.resize(r::kMaxTransfers + 2U, n_loc);
@@ -2009,6 +2038,8 @@ int cmd_route(args const& a) {
     using tt_t = std::decay_t<decltype(type_tag)>;
     auto rctx = reuse_ctx{};
     auto range_out = n::routing::raptor_state{};
+    auto best_arrivals = std::vector<stop_arrival>(
+        range && !target_stops ? tt.n_locations() : 0U);
     constexpr auto kUnreachableT = std::numeric_limits<tt_t>::max();
     auto const block = static_cast<std::size_t>(dep_count) * n_dests;
     auto tt_buf = std::vector<tt_t>(block);
@@ -2074,7 +2105,7 @@ int cmd_route(args const& a) {
           if (!ra.has_value()) {
             make_range_raptor(tt, q, window_base, rctx, ra);
           }
-          range_step(tt, q, *ra, rctx, range_out);
+          range_step(tt, q, *ra, rctx, range_out, best_arrivals);
         }
         auto const& state =
             range ? range_out
@@ -2112,26 +2143,16 @@ int cmd_route(args const& a) {
             if (egress.begin_[s] == egress.begin_[s + 1U]) {
               continue;
             }
-            // Same values as nigiri::routing::for_each_one_to_all_round_time
-            // (rounds 0..max_transfers+1, duration = arrival on the day base
-            // round<days>(start) minus start), read directly to avoid a
-            // std::function call per stop and round.
-            auto best = std::numeric_limits<std::int64_t>::max();
-            auto best_k = std::uint8_t{0U};
-            for (auto k = egress_round0 ? 0U : 1U; k <= max_transfers + 1U;
-                 ++k) {
-              auto const v = arrivals[k][s];
-              if (v != n::kInvalidDelta<n::direction::kForward>) {
-                auto const d = base_offset + static_cast<std::int64_t>(v);
-                if (d < best) {
-                  best = d;
-                  best_k = static_cast<std::uint8_t>(k);
-                }
-              }
-            }
-            if (best == std::numeric_limits<std::int64_t>::max()) {
+            auto const arrival =
+                range ? best_arrivals[s]
+                      : best_stop_arrival(arrivals, s, egress_round0 ? 0U : 1U,
+                                          max_transfers + 2U);
+            if (arrival.time_ == n::kInvalidDelta<n::direction::kForward> ||
+                (!egress_round0 && arrival.round_ == 0U)) {
               continue;
             }
+            auto const best = base_offset + arrival.time_;
+            auto const best_k = arrival.round_;
             for (auto j = egress.begin_[s]; j != egress.begin_[s + 1U]; ++j) {
               auto const d = egress.value_[j];
               auto const total = best + egress.minutes_[j];
