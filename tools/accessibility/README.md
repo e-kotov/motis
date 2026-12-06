@@ -293,16 +293,20 @@ JSON has no `histograms` field.
   a 120-minute cap it drops bin 120, which R5 cannot hold because its travel-time
   limit is strict. Caps above 120 have no R5 equivalent. Walks are whole minutes
   rounded up here, so a 61-second walk is in bin 2, where R5 would put it in bin 1.
-- **Speed with the option off.** The histogram call is compiled out of the routing
-  worker when the option is off, but the generated code of that worker still differs
-  from the code before histograms were added (inlining and layout change with the
-  surrounding source), so its speed is a measured property, not a guarantee. On the
-  EE 1,000-origin sample (16,630 destinations, 120 and 1 departures, 8 threads, 20
-  repetitions in shuffled order), the one-sided 95 % bootstrap upper bound of the
-  option-off slowdown relative to the earlier code, net of the A/A difference, was
-  −0.65 % (120 departures) and at most +0.47 % (1 departure), within pre-stated
-  margins of 1 % and 3 %. With the option on, the same build took about 16 % (120
-  departures) and 10 % (1 departure) longer than with it off.
+- **Speed with the option off: not established as unchanged.** The histogram call is
+  compiled out of the routing worker when the option is off, but the generated code of
+  the tool's routing code (worker and Nigiri RAPTOR instantiations) still differs from
+  the code before histograms were added, and speed also depends on where identical code
+  is placed: the same worker machine code ran its egress loop 24.8 or 33.8 worker-seconds
+  in two builds. Measured on the EE 1,000-origin sample (16,630 destinations, 8 threads,
+  20 repetitions in shuffled order) with builds of the same kind for the base and this
+  code, the one-sided 95 % bootstrap upper bound of the option-off slowdown, net of the
+  A/A difference, was, for routing wall time (`route_wall_ms`), +3.2 % (120
+  departures), +5.3 % (1 departure, `--reuse-state`) and +2.6 % (1 departure,
+  `--range`), and for process wall time +3.3 %, +4.2 % and +3.0 %. Built from a fresh
+  CMake configure instead, the bounds were +15.8 %, +8.8 % and +10.0 % (routing wall)
+  and +15.6 %, +6.0 % and +5.5 % (process wall). With the option on, the same builds
+  were 1–12 % faster than with it off, again a placement effect.
 - **Outputs never overwrite each other or an input.** `route` rejects (exit 2,
   before opening any output) an output that is the same file as another output or
   as an input. Outputs: `--out`, `--r5r-out` (`ttm.bin`, `accessibility.csv`),
