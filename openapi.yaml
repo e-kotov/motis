@@ -6750,9 +6750,11 @@ components:
             destination set's `pedestrianSpeed` and `maxMatchingDistance`) if its duration is at
             most `60 * maxTravelTime` seconds and at most `maxDirectTime` when given; otherwise
             unreachable. No straight-line pruning and no `onetomany_max_many` limit. The search
-            runs with a larger internal budget so that OSR's cost ceiling does not drop walks
-            within the limit. The walk limit must not exceed `street_routing_max_direct_seconds`
-            or 65534 s (422); `maxDirectTime` 0 is refused (400).
+            always runs with OSR's largest budget (65534 s, cost ceiling 82218) and keeps walks
+            within the limit, so costs without duration (gates, private barriers) do not drop
+            walks below that ceiling. The walk limit must not exceed
+            `street_routing_max_direct_seconds` or 65534 s (422); `maxDirectTime` 0 is refused
+            (400); the destination set's `pedestrianSpeed` must be at least 0.3 m/s (422).
             Cells are minutes rounded up from whole seconds (a 58 s walk is 1 min); percentiles
             and accessibility use these minutes, so a 58 s walk does not count at a 1-min step
             cutoff (R5 decays on seconds). Every departure carries the same walk.

@@ -121,23 +121,24 @@ walk_targets match_walk_targets(ep::routing const&,
                                 osr_parameters const&,
                                 std::chrono::steady_clock::time_point deadline);
 
-// OSR stops a one-to-many search at a generalized-cost ceiling derived from
-// its duration budget (osr::cost_search_limit), so a walk whose cost per
-// second exceeds that ceiling's ratio is missed although its duration is
-// within the budget. walk_search_budget returns the smallest budget whose
-// ceiling covers `limit` seconds of walking at the highest cost per second
-// that the foot profile's way costs can reach at this speed, with 10 % and
-// 300 cost units of slack; 0 if that budget exceeds OSR's largest duration.
-// The bound covers the way cost factors and the big-street speed term; node
-// costs (gates, barriers), the rounding of each edge to whole seconds and
-// matching penalties beyond OSR's budgeted cap are covered by the slack only.
-std::chrono::seconds walk_search_budget(osr_parameters const&,
-                                        std::chrono::seconds limit);
+// OSR ends a one-to-many search at a generalized-cost ceiling derived from
+// its duration budget (osr::cost_search_limit), and costs without duration
+// (barriers: a private gate adds 600, a gate 30; whole-second rounding of
+// short edges) make that ceiling miss walks that are within the budget. The
+// walk-only search therefore always runs with the largest budget OSR accepts
+// (kMaxWalkBudget, whose ceiling is the highest cost limit reachable through
+// OSR's one-to-many entry point) and keeps the walks within the requested
+// limit afterwards.
+constexpr auto kMaxWalkBudget = std::chrono::seconds{65534};
+
+// Lowest walking speed for walk-only: OSR's foot profile divides the big-street
+// cost by (speed - 0.2 m/s); at or below 0.2 m/s that cost is not defined.
+constexpr auto kMinWalkSpeed = 0.3;
 
 // Walks from `origin` to every target: one OSR one-to-many search (FOOT) run
-// with `budget`, kept where the duration is at most `limit`. Returns
-// (destination, minutes rounded up) in destination order. No straight-line
-// pruning and no per-call target limit.
+// with `budget` (kMaxWalkBudget in the endpoint), kept where the duration is
+// at most `limit`. Returns (destination, minutes rounded up) in destination
+// order. No straight-line pruning and no per-call target limit.
 std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_walks(
     ep::routing const&,
     geo::latlng const& origin,

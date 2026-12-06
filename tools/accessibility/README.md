@@ -356,17 +356,21 @@ if its duration is at most the walk limit: `60 × maxTravelTime` seconds, or
 - One search per origin covers every destination of the set: no straight-line
   pruning and no `onetomany_max_many` limit. The destinations are matched once per
   request.
-- OSR ends a search at a generalized-cost ceiling derived from its duration budget,
-  so a walk that costs more per second than that ceiling allows is missed even when
-  its duration is within the budget (the stock one-to-many endpoint behaves so). The
-  walk-only search therefore runs with a larger internal budget, chosen so that its
-  ceiling covers the limit at the highest cost per second that the foot profile's way
-  costs reach at this speed, plus slack, and keeps the walks within the limit. Node
-  costs (gates, barriers), the rounding of each edge to whole seconds and matching
-  penalties are covered by the slack only.
+- OSR ends a search at a generalized-cost ceiling derived from its duration budget
+  (`ceil(1.25 × budget) + 300` for walking, plus up to 300 per endpoint for matching
+  penalties). Costs without duration (a private gate adds 600, a gate 30, and short
+  edges round to 0 s) let a walk exceed that ceiling while its duration is within the
+  budget; the stock one-to-many endpoint misses such walks. The walk-only search
+  therefore always runs with the largest budget OSR accepts (65,534 s, cost ceiling
+  82,218) and keeps the walks within the walk limit afterwards. A walk is missed only
+  if its generalized cost exceeds that ceiling (for a 1-minute walk: more than 130
+  private gates). The search then covers everything below that cost from each origin
+  (about 98 km of plain streets at 1.2 m/s), whatever the walk limit.
 - The walk limit must not exceed `street_routing_max_direct_seconds` or 65,534 s
-  (OSR's 16-bit durations), and the internal budget must stay within 65,534 s;
-  otherwise 422. `maxDirectTime` 0 is refused (400).
+  (OSR's 16-bit durations); otherwise 422. `maxDirectTime` 0 is refused (400). The
+  destination set's `pedestrianSpeed` must be at least 0.3 m/s (422): OSR's walking
+  cost on big streets divides by (speed − 0.2 m/s) and is not defined at or below
+  0.2 m/s.
 - Cells are minutes rounded up from OSR's whole seconds: a 58 s walk is 1 minute.
   Percentiles and accessibility use these minutes, so with the step decay a 58 s walk
   does not count at a 1-minute cutoff (R5 decays on seconds and would count it; R5's

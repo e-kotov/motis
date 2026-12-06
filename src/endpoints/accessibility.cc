@@ -52,7 +52,8 @@ namespace {
 
 // Longest walk the street router can return: OSR durations are 16-bit
 // seconds and 65535 is reserved.
-constexpr auto kMaxWalkSeconds = std::int64_t{65534};
+constexpr auto kMaxWalkSeconds =
+    static_cast<std::int64_t>(acc::kMaxWalkBudget.count());
 
 // ------------------------------------------------------------ request body
 json::object parse_body(net::route_request const& req) {
@@ -834,17 +835,19 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   auto const radius = static_cast<double>(max_direct) * set->pedestrian_speed_ +
                       2.0 * set->max_matching_distance_ + 1.0;
   // Walking only: one street search per origin over all destinations (no
-  // straight-line pruning), run with a budget whose cost ceiling covers the
-  // requested walk limit; the destinations are matched once per request.
-  auto walk_budget = std::chrono::seconds{0};
+  // straight-line pruning), run with the largest budget OSR accepts so that
+  // its cost ceiling does not drop walks within the requested limit; the
+  // destinations are matched once per request.
   auto targets = acc::walk_targets{};
-  if (walk_only && walk_s > 0) {
-    walk_budget = acc::walk_search_budget(params, std::chrono::seconds{walk_s});
+  if (walk_only) {
     utl::verify<net::too_many_exception>(
-        walk_budget.count() != 0,
-        "walkOnly: a walk of {} s at {} m/s needs a street search beyond the "
-        "street router's limit of {} s; lower maxTravelTime or maxDirectTime",
-        walk_s, set->pedestrian_speed_, kMaxWalkSeconds);
+        set->pedestrian_speed_ >= acc::kMinWalkSpeed,
+        "walkOnly needs a destination set with pedestrianSpeed >= {} m/s (the "
+        "street router's walking cost is not defined at or below 0.2 m/s); "
+        "this set has {} m/s",
+        acc::kMinWalkSpeed, set->pedestrian_speed_);
+  }
+  if (walk_only && walk_s > 0) {
     try {
       targets = acc::match_walk_targets(
           routing_, set->coords_, set->max_matching_distance_, params, deadline);
@@ -976,7 +979,7 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
         if (walk_s > 0) {
           for (auto const& [d, m] : acc::compute_walks(
                    routing_, origins[o], targets,
-                   std::chrono::seconds{walk_s}, walk_budget,
+                   std::chrono::seconds{walk_s}, acc::kMaxWalkBudget,
                    set->max_matching_distance_, params)) {
             direct_dest.push_back(d);
             direct_min.push_back(m);
