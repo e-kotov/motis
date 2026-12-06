@@ -106,7 +106,6 @@ jobs:
         with:
           r-version: release
 
-      - uses: r-lib/actions/setup-rtools@v2
 
       - name: Compile pure C11 R shim with Rtools MinGW-w64 & run R smoke test
         shell: pwsh
