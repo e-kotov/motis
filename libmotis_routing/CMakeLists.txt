@@ -2,11 +2,8 @@ cmake_minimum_required(VERSION 3.22)
 cmake_policy(SET CMP0077 NEW)
 cmake_policy(SET CMP0091 NEW)
 
-# Static MSVC CRT (/MT) when MOTIS_MIMALLOC=OFF so libmotis_routing.dll is
-# self-contained for Rtools MinGW-w64 and Python wheels (zero VC++ redist dep).
-if (MSVC AND NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-endif()
+# Use standard dynamic MSVC CRT (/MD) uniformly across abseil-cpp, protobuf,
+# boost, nigiri, and osr (matching upstream MOTIS/nigiri CI and Python MSVC CRT).
 
 project(motis_routing_lib LANGUAGES C CXX ASM)
 
@@ -28,7 +25,7 @@ set(NIGIRI_MIMALLOC OFF CACHE BOOL "Disable nigiri mimalloc" FORCE)
 set(CISTA_USE_MIMALLOC OFF CACHE BOOL "Disable cista mimalloc" FORCE)
 
 if (MSVC)
-  set(protobuf_MSVC_STATIC_RUNTIME ON CACHE BOOL "Match /MT CRT" FORCE)
+  set(protobuf_MSVC_STATIC_RUNTIME OFF CACHE BOOL "Match /MD CRT" FORCE)
   add_definitions(-D_CRT_SECURE_NO_WARNINGS=1 -DNOMINMAX)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /wd4996")
 endif()
@@ -41,6 +38,9 @@ set(ENABLE_DATE_TESTING OFF CACHE BOOL "" FORCE)
 if (APPLE)
   set(USE_RES_TZ_DB OFF CACHE BOOL "" FORCE)
   set(USE_SYSTEM_TZ_DB ON CACHE BOOL "" FORCE)
+  if (NOT TARGET ianatzdb-res)
+    add_library(ianatzdb-res INTERFACE)
+  endif()
 else()
   set(USE_RES_TZ_DB ON CACHE BOOL "" FORCE)
   set(USE_SYSTEM_TZ_DB OFF CACHE BOOL "" FORCE)
