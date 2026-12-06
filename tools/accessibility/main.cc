@@ -1972,8 +1972,9 @@ struct histogram_output {
 
   // buf: n_iterations x n_dests travel minutes (iteration-major). Out of
   // line, with per-thread buffers here, so that the routing worker gains only
-  // a call: inlined, the encoder changed the code generated for the worker's
-  // egress loop and slowed it with the option off.
+  // a call (and only in its --histograms instantiation): inlined, the encoder
+  // changed the code generated for the worker's egress loop and slowed it
+  // with the option off.
   template <typename T>
   [[gnu::noinline]] void origin(std::uint32_t const o,
                                 T const* buf,
@@ -2905,9 +2906,12 @@ int cmd_route(args const& a) {
   // else u16): the egress loop is memory-bound and a u16 buffer slowed it by
   // ~70 %. The stats tag selects, at compile time, whether the egress loop
   // counts its work (--egress-stats); without it the loop has no counters.
-  auto worker_t = [&](auto const type_tag, auto const stats_tag) {
+  // The histogram tag likewise compiles the --histograms call in or out.
+  auto worker_t = [&](auto const type_tag, auto const stats_tag,
+                      auto const hist_tag) {
     using tt_t = std::decay_t<decltype(type_tag)>;
     constexpr auto kStats = decltype(stats_tag)::value;
+    constexpr auto kHist = decltype(hist_tag)::value;
     auto rctx = reuse_ctx{};
     auto range_out = n::routing::raptor_state{};
     constexpr auto kUnreachableT = std::numeric_limits<tt_t>::max();
@@ -3154,7 +3158,7 @@ int cmd_route(args const& a) {
       } else if (emit_r5r) {
         r5r->origin(o, tt_buf.data(), kUnreachableT);
       }
-      if (emit_histograms) {
+      if constexpr (kHist) {
         hist->origin(o, tt_buf.data(), kUnreachableT);
       }
       if (!discard && write_stream) {
@@ -3200,10 +3204,17 @@ int cmd_route(args const& a) {
   };
   auto worker = [&]() {
     auto const run = [&](auto const type_tag) {
-      if (egress_stats) {
-        worker_t(type_tag, std::true_type{});
+      auto const with_stats = [&](auto const hist_tag) {
+        if (egress_stats) {
+          worker_t(type_tag, std::true_type{}, hist_tag);
+        } else {
+          worker_t(type_tag, std::false_type{}, hist_tag);
+        }
+      };
+      if (emit_histograms) {
+        with_stats(std::true_type{});
       } else {
-        worker_t(type_tag, std::false_type{});
+        with_stats(std::false_type{});
       }
     };
     if (tt16) {
