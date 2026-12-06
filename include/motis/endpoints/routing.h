@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <cstdint>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -25,6 +26,12 @@
 #include "motis/rental_options.h"
 
 namespace motis::ep {
+
+// Accessibility hook (default nullptr: no effect). While set on the calling
+// thread, get_offsets appends, for every WALK offset it returns, the exact osr
+// street duration in seconds (before the rounding up to whole minutes), in the
+// order of the returned offsets.
+extern thread_local std::vector<std::int64_t>* walk_offset_seconds_sink;
 
 constexpr auto const kInfinityDuration =
     nigiri::duration_t{std::numeric_limits<nigiri::duration_t::rep>::max()};

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -45,6 +47,19 @@ namespace json = boost::json;
 namespace n = nigiri;
 namespace acc = motis::accessibility;
 using http_status = boost::beast::http::status;
+
+namespace motis::accessibility {
+
+// Floored egress walks per stored set (experimental floorWalks rule); an
+// entry lives as long as its set.
+struct floor_egress_cache {
+  std::mutex mutex_;
+  std::vector<std::pair<std::weak_ptr<destination_set const>,
+                        std::shared_ptr<csr const>>>
+      entries_;
+};
+
+}  // namespace motis::accessibility
 
 namespace motis::ep {
 
@@ -271,6 +286,81 @@ std::vector<std::vector<acc::point_connector>> connectors_before(
   }
 }
 
+// The same with the exact walk seconds (experimental floorWalks rule).
+std::vector<std::vector<acc::point_connector_seconds>> connector_seconds_before(
+    routing const& r,
+    std::span<place_t const> points,
+    osr::direction const dir,
+    std::chrono::seconds const max,
+    double const max_matching_distance,
+    osr_parameters const& params,
+    acc::clock_t_::time_point const deadline,
+    unsigned const max_request_seconds,
+    std::string_view const what) {
+  try {
+    return acc::compute_connector_seconds(r, points, dir, max,
+                                          max_matching_distance, params, 1U,
+                                          deadline);
+  } catch (acc::deadline_exceeded const& e) {
+    throw net::too_many_exception{fmt::format(
+        "the request ran longer than {} s while computing {} ({} of {} "
+        "points done); send fewer points per request "
+        "(accessibility.max_request_seconds in config.yml)",
+        max_request_seconds, what, e.done_, e.total_)};
+  }
+}
+
+// Experimental rules of a request (off by default; tools/accessibility/
+// README.md, "Experimental rules"):
+//   boardSlack60  a vehicle is boardable only if it departs more than 60 s
+//                 after the ready time (in whole minutes: at least 2 minutes
+//                 after it), at every boarding
+//   floorWalks    access, egress and direct walks cost floor(osr seconds / 60)
+//                 minutes instead of the rounded-up minutes (which walks
+//                 exist does not change)
+struct experimental_rules {
+  bool any() const { return board_slack_ || floor_walks_; }
+  bool board_slack_{false};
+  bool floor_walks_{false};
+};
+
+experimental_rules parse_rules(json::object const& o) {
+  auto r = experimental_rules{};
+  auto const* v = o.if_contains("experimentalRules");
+  if (v == nullptr || v->is_null()) {
+    return r;
+  }
+  utl::verify<net::bad_request_exception>(
+      v->is_array(), "experimentalRules must be an array of strings");
+  for (auto const& x : v->as_array()) {
+    utl::verify<net::bad_request_exception>(
+        x.is_string(), "experimentalRules must be an array of strings");
+    auto const name = std::string_view{x.as_string()};
+    if (name == "boardSlack60") {
+      r.board_slack_ = true;
+    } else if (name == "floorWalks") {
+      r.floor_walks_ = true;
+    } else {
+      throw net::bad_request_exception{fmt::format(
+          "unknown experimental rule {} (known: boardSlack60, floorWalks)",
+          name)};
+    }
+  }
+  return r;
+}
+
+std::vector<std::vector<acc::point_connector>> floored(
+    std::vector<std::vector<acc::point_connector_seconds>> const& in) {
+  auto out = std::vector<std::vector<acc::point_connector>>(in.size());
+  for (auto i = 0U; i != in.size(); ++i) {
+    out[i].reserve(in[i].size());
+    for (auto const& c : in[i]) {
+      out[i].push_back({c.stop_, acc::floor_walk_minutes(c.seconds_)});
+    }
+  }
+  return out;
+}
+
 // At most `max` accessibility requests at a time.
 struct slot {
   slot(std::atomic_uint& c, unsigned const max) : c_{c} {
@@ -449,7 +539,8 @@ accessibility_ep::accessibility_ep(config const& c,
       in_flight_{std::make_shared<std::atomic_uint>(0U)},
       max_concurrent_{c.get_accessibility().max_concurrent_ != 0U
                           ? c.get_accessibility().max_concurrent_
-                          : std::max(1U, c.n_threads() - 1U)} {}
+                          : std::max(1U, c.n_threads() - 1U)},
+      floor_egress_{std::make_shared<acc::floor_egress_cache>()} {}
 
 // ------------------------------------------------------------- prepare
 net::reply accessibility_ep::prepare(net::route_request const& req) const {
@@ -573,6 +664,66 @@ template <typename T>
 acc::search_worker<T>& thread_worker() {
   thread_local auto w = acc::search_worker<T>{};
   return w;
+}
+
+// The egress walks of a stored set under the floorWalks rule: the set's own
+// walking settings and rows (the stock admission), each walk costing
+// floor(osr seconds / 60). Computed on first use and kept while the set lives.
+std::shared_ptr<acc::csr const> floor_egress(
+    acc::floor_egress_cache& cache,
+    routing const& r,
+    std::shared_ptr<acc::destination_set const> const& set,
+    n::timetable const& tt,
+    acc::clock_t_::time_point const deadline,
+    unsigned const max_request_seconds) {
+  auto const find = [&]() -> std::shared_ptr<acc::csr const> {
+    std::erase_if(cache.entries_,
+                  [](auto const& e) { return e.first.expired(); });
+    for (auto const& [s, c] : cache.entries_) {
+      if (s.lock() == set) {
+        return c;
+      }
+    }
+    return nullptr;
+  };
+  {
+    auto const lock = std::lock_guard{cache.mutex_};
+    if (auto c = find(); c != nullptr) {
+      return c;
+    }
+  }
+  auto places = std::vector<place_t>{};
+  places.reserve(set->coords_.size());
+  for (auto const& c : set->coords_) {
+    places.emplace_back(osr::location{c, osr::kNoLevel});
+  }
+  auto const conn = connector_seconds_before(
+      r, places, osr::direction::kBackward,
+      std::chrono::seconds{set->max_post_transit_seconds_},
+      set->max_matching_distance_, walk_params(set->pedestrian_speed_),
+      deadline, max_request_seconds,
+      "the floored egress walks of the destination set");
+  auto list = std::vector<acc::connector>{};
+  for (auto i = 0U; i != conn.size(); ++i) {
+    for (auto const& c : conn[i]) {
+      auto const m = acc::floor_walk_minutes(c.seconds_);
+      utl::verify(m <= acc::kMaxConnectorMinutes, "egress walk of {} minutes",
+                  m);
+      list.push_back({i, c.stop_, static_cast<std::uint16_t>(m)});
+    }
+  }
+  auto e = acc::csr::build(list, tt.n_locations(), true);
+  e.sort_by_minutes();
+  utl::verify(e.size() == set->egress_.size(),
+              "floored egress walks: {} rows, the stored set has {}", e.size(),
+              set->egress_.size());
+  auto const out = std::make_shared<acc::csr const>(std::move(e));
+  auto const lock = std::lock_guard{cache.mutex_};
+  if (auto c = find(); c != nullptr) {
+    return c;  // computed by a concurrent request
+  }
+  cache.entries_.emplace_back(set, out);
+  return out;
 }
 
 }  // namespace
@@ -710,6 +861,7 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   utl::verify<net::bad_request_exception>(
       egress_rounds == "transit" || egress_rounds == "all",
       "egressRounds must be transit or all");
+  auto const rules = parse_rules(body);
 
   // --- product options
   auto const journeys = prod == product::kJourneys;
@@ -723,6 +875,9 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   auto const with_via =
       journeys || (prod == product::kMatrix && boolean(body, "withEgressStop",
                                                        false));
+  utl::verify<net::bad_request_exception>(
+      !(journeys && rules.board_slack_),
+      "the experimental rule boardSlack60 is not available for journeys");
   if (journeys) {
     // The journey rebuild reads the round times of the reused search, which a
     // Nigiri one_to_all with a caller-owned state does not expose here.
@@ -788,10 +943,25 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   for (auto const& c : origins) {
     origin_places.emplace_back(osr::location{c, osr::kNoLevel});
   }
-  auto const access = connectors_before(
-      routing_, origin_places, osr::direction::kForward,
-      std::chrono::seconds{max_pre}, set->max_matching_distance_, params,
-      deadline, lim.max_request_seconds_, "access walks of the origins");
+  auto const access =
+      rules.floor_walks_
+          ? floored(connector_seconds_before(
+                routing_, origin_places, osr::direction::kForward,
+                std::chrono::seconds{max_pre}, set->max_matching_distance_,
+                params, deadline, lim.max_request_seconds_,
+                "access walks of the origins"))
+          : connectors_before(routing_, origin_places,
+                              osr::direction::kForward,
+                              std::chrono::seconds{max_pre},
+                              set->max_matching_distance_, params, deadline,
+                              lim.max_request_seconds_,
+                              "access walks of the origins");
+  auto const floor_egress_csr =
+      rules.floor_walks_
+          ? floor_egress(*floor_egress_, routing_, set, tt, deadline,
+                         lim.max_request_seconds_)
+          : nullptr;
+  auto const& egress = rules.floor_walks_ ? *floor_egress_csr : set->egress_;
   // A direct walk of at most max_direct seconds cannot cover more than
   // speed * max_direct meters between the matched points; each point lies
   // within the matching distance of its match.
@@ -858,8 +1028,16 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   } else if (!binary && !csv) {
     fmt::format_to(std::back_inserter(out),
                    R"({{"destinationSet":"{}","product":"{}","nOrigins":{},)"
-                   R"("nDestinations":{},"maxTravelTime":{},"departures":[)",
+                   R"("nDestinations":{},"maxTravelTime":{},)",
                    set->id_, product_str, n_origins, n_dests, max_travel);
+    if (rules.any()) {
+      fmt::format_to(std::back_inserter(out), R"("experimentalRules":[{}],)",
+                     rules.board_slack_ && rules.floor_walks_
+                         ? R"("boardSlack60","floorWalks")"
+                     : rules.board_slack_ ? R"("boardSlack60")"
+                                          : R"("floorWalks")");
+    }
+    out += R"("departures":[)";
     for (auto i = 0; i != dep_count; ++i) {
       fmt::format_to(std::back_inserter(out), "{}{}", i == 0 ? "" : ",",
                      dep_start + i * dep_step);
@@ -877,15 +1055,19 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   }
 
   // --- per origin
-  auto const run = [&](auto const type_tag) {
+  // The boardSlack60 rule runs the search compiled in its own translation
+  // unit (acc::route_origin_board_slack); the stock instantiation is the same
+  // as without the rule.
+  auto const run = [&](auto const type_tag, auto const board_slack_tag) {
     using T = std::decay_t<decltype(type_tag)>;
+    constexpr auto kBoardSlack = decltype(board_slack_tag)::value;
     constexpr auto kUnreachableT = acc::search_worker<T>::kUnreachableT;
     auto& w = thread_worker<T>();
     w.resize(static_cast<std::size_t>(dep_count), n_dests, with_transfers,
              with_via);
     w.jc_.st_ = acc::journey_stats{};
     auto tm = acc::search_timers{};
-    auto no_stats = std::false_type{};  // unused by the stats-free loop
+    [[maybe_unused]] auto no_stats = std::false_type{};  // stats-free loop
     auto starts = std::vector<n::routing::offset>{};
     auto direct_dest = std::vector<std::uint32_t>{};
     auto direct_min = std::vector<std::uint16_t>{};
@@ -913,7 +1095,16 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       }
       direct_dest.clear();
       direct_min.clear();
-      if (max_direct > 0) {
+      if (max_direct > 0 && rules.floor_walks_) {
+        for (auto const& [d, sec] : acc::compute_direct_seconds(
+                 routing_, origins[o], set->coords_,
+                 static_cast<double>(max_direct), radius,
+                 set->max_matching_distance_, params)) {
+          direct_dest.push_back(d);
+          direct_min.push_back(
+              static_cast<std::uint16_t>(acc::floor_walk_minutes(sec)));
+        }
+      } else if (max_direct > 0) {
         for (auto const& [d, m] : acc::compute_direct(
                  routing_, origins[o], set->coords_,
                  static_cast<double>(max_direct), radius,
@@ -922,9 +1113,14 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
           direct_min.push_back(m);
         }
       }
-      acc::route_origin<false>(tt, settings, starts, direct_dest, direct_min,
-                               set->egress_, n_dests, set->n_egress_stops_, w,
-                               tm, no_stats);
+      if constexpr (kBoardSlack) {
+        acc::route_origin_board_slack(tt, settings, starts, direct_dest,
+                                      direct_min, egress, n_dests, w, tm);
+      } else {
+        acc::route_origin<false>(tt, settings, starts, direct_dest, direct_min,
+                                 egress, n_dests, set->n_egress_stops_, w, tm,
+                                 no_stats);
+      }
       auto const* const tt_buf = w.tt_buf_.data();
       switch (prod) {
         case product::kMatrix:
@@ -1048,10 +1244,16 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
     }
     jstats = w.jc_.st_;
   };
-  if (tt16) {
-    run(std::uint16_t{});
+  if (rules.board_slack_) {
+    if (tt16) {
+      run(std::uint16_t{}, std::true_type{});
+    } else {
+      run(std::uint8_t{}, std::true_type{});
+    }
+  } else if (tt16) {
+    run(std::uint16_t{}, std::false_type{});
   } else {
-    run(std::uint8_t{});
+    run(std::uint8_t{}, std::false_type{});
   }
 
   if (binary && journeys) {

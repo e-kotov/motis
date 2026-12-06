@@ -67,7 +67,8 @@ constexpr bool kHasReusableOneToAll =
 // `finish` = false leaves one_to_all_arrivals_ as the search wrote them (the
 // caller then applies the finish rule itself, see the egress loop) and saves
 // the pass over all rounds and locations.
-template <bool Preds = false, typename TT>
+// BoardSlack: Nigiri's experimental boarding slack in minutes (0 = stock).
+template <bool Preds = false, std::uint8_t BoardSlack = 0U, typename TT>
 nigiri::routing::raptor_state const& one_to_all_reuse(
     TT const& tt,
     nigiri::routing::query const& q,
@@ -75,6 +76,8 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
     bool const finish = true) {
   namespace n = nigiri;
   namespace r = nigiri::routing;
+  static_assert(BoardSlack == 0U || !kHasReusableOneToAll<TT>,
+                "the boarding slack needs the search with a reused state");
   constexpr auto kVias = n::via_offset_t{0U};
   auto const ns = [](auto const a, auto const b) {
     return static_cast<std::uint64_t>(
@@ -99,7 +102,7 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
                        .count()};
   auto ra =
       r::raptor<n::direction::kForward, false, kVias,
-                r::search_mode::kOneToAll, Preds>{tt,
+                r::search_mode::kOneToAll, Preds, BoardSlack>{tt,
                                            nullptr,
                                            c.state_,
                                            c.is_dest_,
@@ -169,11 +172,15 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
 // earlier rounds, its own cap) in `out`, with exactly the layout one_to_all
 // returns. Requires one Nigiri day base for the whole window (checked by the
 // caller).
-using range_raptor_t =
+template <std::uint8_t BoardSlack = 0U>
+using range_raptor_for =
     nigiri::routing::raptor<nigiri::direction::kForward,
                             false,
                             nigiri::via_offset_t{0U},
-                            nigiri::routing::search_mode::kOneToAll>;
+                            nigiri::routing::search_mode::kOneToAll,
+                            false,
+                            BoardSlack>;
+using range_raptor_t = range_raptor_for<>;
 
 void make_range_raptor(nigiri::timetable const&,
                        nigiri::routing::query const&,
@@ -184,6 +191,32 @@ void make_range_raptor(nigiri::timetable const&,
 void range_step(nigiri::timetable const&,
                 nigiri::routing::query const&,
                 range_raptor_t&,
+                reuse_ctx const&,
+                nigiri::routing::raptor_state& out);
+
+// ------------------------------------------- experimental boardSlack60 rule
+// A vehicle is boardable only if it departs more than 60 s after the ready
+// time (R5's MINIMUM_BOARD_WAIT_SEC test, departure > ready + 60 s). Ready
+// times are whole minutes (the floor of the exact time), so in minutes this
+// is departure >= ready + 2: Nigiri's BoardSlack = 2. It applies at every
+// boarding (after the access walk, a same-stop transfer or a footpath); the
+// stored arrivals, MOTIS's transfers, same-stop minimum and footpaths are
+// unchanged.
+constexpr auto kBoardSlackMinutes = std::uint8_t{2U};
+using range_raptor_board_slack_t = range_raptor_for<kBoardSlackMinutes>;
+
+// Defined in search_board_slack.cc, the only translation unit that
+// instantiates the search with the slack (a second instantiation in the
+// files of the stock search would change how the stock search is compiled).
+void make_range_raptor(nigiri::timetable const&,
+                       nigiri::routing::query const&,
+                       nigiri::day_idx_t base,
+                       reuse_ctx&,
+                       std::optional<range_raptor_board_slack_t>&);
+
+void range_step(nigiri::timetable const&,
+                nigiri::routing::query const&,
+                range_raptor_board_slack_t&,
                 reuse_ctx const&,
                 nigiri::routing::raptor_state& out);
 
@@ -244,8 +277,9 @@ struct search_worker {
 // `direct_dest` / `direct_minutes`: the origin's departure-independent direct
 // walks; `egress`: CSR by location of (destination, minutes), entries sorted
 // by minutes (csr::sort_by_minutes). `n_egress_stops` is only used by the
-// egress statistics.
-template <bool kStats, typename T, typename Stats>
+// egress statistics. BoardSlack != 0 is instantiated only in
+// search_board_slack.cc (route_origin_board_slack).
+template <bool kStats, typename T, typename Stats, std::uint8_t BoardSlack = 0U>
 void route_origin(nigiri::timetable const& tt,
                   search_settings const& s,
                   std::span<nigiri::routing::offset const> starts,
@@ -277,7 +311,7 @@ void route_origin(nigiri::timetable const& tt,
   auto& rctx = w.rctx_;
   auto& jc = w.jc_;
   // --range: departures latest first through one raptor per origin
-  auto ra = std::optional<range_raptor_t>{};
+  auto ra = std::optional<range_raptor_for<BoardSlack>>{};
   for (auto ii = 0U; ii != s.dep_count_; ++ii) {
     auto const di = s.range_ ? s.dep_count_ - 1U - ii : ii;
     auto* row_tt = w.tt_buf_.data() + static_cast<std::size_t>(di) * n_dests;
@@ -332,8 +366,10 @@ void route_origin(nigiri::timetable const& tt,
         s.range_ ? w.range_out_
                  : (s.reuse_state_
                         ? (s.journeys_ && s.native_preds_
-                               ? one_to_all_reuse<true>(tt, q, rctx, s.target_stops_)
-                               : one_to_all_reuse(tt, q, rctx, s.target_stops_))
+                               ? one_to_all_reuse<true, BoardSlack>(
+                                     tt, q, rctx, s.target_stops_)
+                               : one_to_all_reuse<false, BoardSlack>(
+                                     tt, q, rctx, s.target_stops_))
                         : fresh);
     auto tr = clock_t_::now();
     tm.kernel_ns_ += static_cast<std::uint64_t>(
@@ -481,5 +517,26 @@ void route_origin(nigiri::timetable const& tt,
     tm.reduce_ns_ += ns_since(tr);
   }
 }
+
+// route_origin with the experimental boardSlack60 rule (search_board_slack.cc;
+// no statistics). Needs s.reuse_state_ or s.range_, and no journeys.
+void route_origin_board_slack(nigiri::timetable const&,
+                              search_settings const&,
+                              std::span<nigiri::routing::offset const> starts,
+                              std::span<std::uint32_t const> direct_dest,
+                              std::span<std::uint16_t const> direct_minutes,
+                              csr const& egress,
+                              std::uint32_t n_dests,
+                              search_worker<std::uint8_t>&,
+                              search_timers&);
+void route_origin_board_slack(nigiri::timetable const&,
+                              search_settings const&,
+                              std::span<nigiri::routing::offset const> starts,
+                              std::span<std::uint32_t const> direct_dest,
+                              std::span<std::uint16_t const> direct_minutes,
+                              csr const& egress,
+                              std::uint32_t n_dests,
+                              search_worker<std::uint16_t>&,
+                              search_timers&);
 
 }  // namespace motis::accessibility

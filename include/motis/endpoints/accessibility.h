@@ -9,6 +9,10 @@
 #include "motis/endpoints/routing.h"
 #include "motis/fwd.h"
 
+namespace motis::accessibility {
+struct floor_egress_cache;
+}  // namespace motis::accessibility
+
 namespace motis::ep {
 
 // POST /api/experimental/destination-sets  (prepare an ordered destination set)
@@ -32,6 +36,9 @@ struct accessibility_ep {
   std::shared_ptr<motis::accessibility::destination_store> store_;
   std::shared_ptr<std::atomic_uint> in_flight_;
   unsigned max_concurrent_;
+  // experimental floorWalks rule: floored egress walks of the stored sets,
+  // computed on first use (the stored sets keep the stock minutes)
+  std::shared_ptr<motis::accessibility::floor_egress_cache> floor_egress_;
 };
 
 }  // namespace motis::ep
