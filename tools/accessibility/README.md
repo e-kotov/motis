@@ -306,7 +306,13 @@ JSON has no `histograms` field.
   build-to-build A/A, was +0.19 % (120 departures) and +1.3 % / +1.7 % (one departure),
   and the option cost about 3–4 % when on. `CMakeLists.txt` therefore adds these two
   flags to the `motis-accessibility` target only (its own objects); MOTIS, Nigiri and
-  the other dependencies keep their flags.
+  the other dependencies keep their flags. Against the code before histograms built
+  as before (default flags, two independent builds), this tool as now built measured
+  one-sided 95 % upper bounds of +0.16 % (120 departures), +4.1 % (1 departure,
+  `--reuse-state`) and +2.4 % (1 departure, `--range`) for the option-off routing wall
+  time. The one-departure difference, about 2–3 ms per 1,000-origin run, lies in the
+  per-origin reduction and egress loops. With the option on, the tool took about 3 %
+  longer than with it off.
 - **Outputs never overwrite each other or an input.** `route` rejects (exit 2,
   before opening any output) an output that is the same file as another output or
   as an input. Outputs: `--out`, `--r5r-out` (`ttm.bin`, `accessibility.csv`),
