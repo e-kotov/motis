@@ -73,6 +73,8 @@
 #include "motis/rental_options.h"
 #include "motis/timetable/modes_to_clasz_mask.h"
 
+#include "histograms.h"
+
 namespace fs = std::filesystem;
 namespace n = nigiri;
 
@@ -1950,6 +1952,75 @@ int cmd_r5r_selftest(args const& a) {
   return failures == 0 && mask_failures == 0 ? 0 : 3;
 }
 
+// ------------------------------------------- travel-time histograms
+// route --histograms FILE: per origin and destination, the number of departure
+// iterations at each whole travel minute 0..cap (histograms.h has the format).
+struct histogram_output {
+  histogram_output(fs::path const& path,
+                   std::uint32_t const n_dests,
+                   std::uint32_t const n_iterations,
+                   std::uint32_t const cap)
+      : n_dests_{n_dests}, n_iterations_{n_iterations}, cap_{cap} {
+    out_.open(path, std::ios::binary);
+    if (!out_) {
+      throw std::runtime_error(
+          fmt::format("--histograms: cannot open {}", path.string()));
+    }
+    auto const h = histograms::file_header(n_dests, n_iterations, cap);
+    out_.write(h.data(), static_cast<std::streamsize>(h.size()));
+  }
+
+  // buf: n_iterations x n_dests travel minutes (iteration-major)
+  template <typename T>
+  void origin(std::uint32_t const o,
+              T const* buf,
+              T const unreachable,
+              histograms::scratch& s,
+              std::string& rec) {
+    rec.clear();
+    histograms::encode_origin(o, buf, n_iterations_, n_dests_, unreachable,
+                              cap_, s, rec);
+    auto const lock = std::lock_guard{mutex_};
+    out_.write(rec.data(), static_cast<std::streamsize>(rec.size()));
+    bytes_ += rec.size();
+  }
+
+  void close() {
+    out_.close();
+    if (!out_) {
+      throw std::runtime_error("--histograms: write failed");
+    }
+  }
+
+  std::uint32_t n_dests_, n_iterations_, cap_;
+  std::ofstream out_;
+  std::mutex mutex_;
+  std::uint64_t bytes_{histograms::kHeaderBytes};
+};
+
+// histogram-fixture --in F.txt --out H.bin: encodes hand-written iteration
+// arrays (format in histograms.h) through the same per-origin encoder as
+// `route --histograms`, for tests against independent references.
+int cmd_histogram_fixture(args const& a) {
+  auto const in_path = a.str("in");
+  auto const out_path = a.str("out");
+  a.check_all_used();
+  auto in = std::ifstream{in_path};
+  if (!in) {
+    throw std::runtime_error(fmt::format("cannot open {}", in_path));
+  }
+  auto const text = std::string{std::istreambuf_iterator<char>{in},
+                                std::istreambuf_iterator<char>{}};
+  auto const bytes = histograms::encode_fixture(text);
+  auto out = std::ofstream{out_path, std::ios::binary};
+  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  out.close();
+  if (!out) {
+    throw std::runtime_error("write failed");
+  }
+  return 0;
+}
+
 // r5r-reduce: the same r5r-style outputs from a raw `route --out` stream (the
 // output-equivalent "raw stream + reducer" path).
 int cmd_r5r_reduce(args const& a) {
@@ -2674,8 +2745,17 @@ int cmd_route(args const& a) {
   // (accessibility.csv).
   auto const r5r_dir = a.str("r5r-out", "");
   auto const emit_r5r = !r5r_dir.empty();
-  if (out_path.empty() && !emit_r5r) {
-    throw std::runtime_error("missing --out (or --r5r-out)");
+  // --histograms FILE: per-destination travel-time histograms over the
+  // departure iterations (opt-in; histograms.h).
+  auto const histograms_path = a.str("histograms", "");
+  auto const emit_histograms = !histograms_path.empty();
+  if (out_path.empty() && !emit_r5r && !emit_histograms) {
+    throw std::runtime_error("missing --out (or --r5r-out, --histograms)");
+  }
+  if (emit_histograms && dep_count > histograms::kMaxIterations) {
+    throw std::runtime_error(
+        fmt::format("--histograms counts are u16: at most {} departures",
+                    histograms::kMaxIterations));
   }
   auto percentiles = std::vector<int>{};
   auto cutoffs_min = std::vector<int>{};
@@ -2708,12 +2788,13 @@ int cmd_route(args const& a) {
   if (cutoff_masks_on &&
       (!r5r_no_ttm || cutoffs_min.empty() || decay_spec != "step" ||
        !out_path.empty() || with_transfers || with_via || target_stops ||
-       egress_stats || row_digest || dep_count > cutoff_masks::kMaxDepartures)) {
+       egress_stats || row_digest || emit_histograms ||
+       dep_count > cutoff_masks::kMaxDepartures)) {
     throw std::runtime_error(fmt::format(
         "--cutoff-masks requires --r5r-out with --r5r-no-ttm, --opportunities, "
         "--decay step, destinations as target, no --out / --with-transfers / "
-        "--with-egress-stop / --egress-stats / --row-digest, and at most {} "
-        "departures",
+        "--with-egress-stop / --egress-stats / --row-digest / --histograms, "
+        "and at most {} departures",
         cutoff_masks::kMaxDepartures));
   }
 
@@ -2804,6 +2885,11 @@ int cmd_route(args const& a) {
                 decay_spec, opportunities.values_, opportunities.names_,
                 !r5r_no_ttm);
   }
+  auto hist = std::optional<histogram_output>{};
+  auto hist_ns = std::atomic_uint64_t{0U};
+  if (emit_histograms) {
+    hist.emplace(histograms_path, n_dests, dep_count, max_travel);
+  }
 
   // The travel-time buffer uses the narrowest record type (u8 for caps <= 253,
   // else u16): the egress loop is memory-bound and a u16 buffer slowed it by
@@ -2830,6 +2916,9 @@ int cmd_route(args const& a) {
     auto my_digest_ns = std::uint64_t{0U};
     auto enc = std::vector<char>{};
     auto my_bitmap_records = std::uint64_t{0U};
+    auto hist_scratch = histograms::scratch{};
+    auto hist_rec = std::string{};
+    auto my_hist_ns = std::uint64_t{0U};
     for (auto oi = next++; oi < origin_list.size(); oi = next++) {
       auto const o = origin_list[oi];
       auto const ti = clock_t_::now();
@@ -3058,6 +3147,14 @@ int cmd_route(args const& a) {
       } else if (emit_r5r) {
         r5r->origin(o, tt_buf.data(), kUnreachableT);
       }
+      if (emit_histograms) {
+        auto const th = clock_t_::now();
+        hist->origin(o, tt_buf.data(), kUnreachableT, hist_scratch, hist_rec);
+        my_hist_ns += static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                clock_t_::now() - th)
+                .count());
+      }
       if (!discard && write_stream) {
         auto const bitmap =
             sparse_stream &&
@@ -3095,6 +3192,7 @@ int cmd_route(args const& a) {
     init_ns += my_init_ns;
     digest_ns += my_digest_ns;
     bitmap_records += my_bitmap_records;
+    hist_ns += my_hist_ns;
     auto const lock = std::lock_guard{stats_mutex};
     stats.merge(st);
     digest.merge(dg);
@@ -3134,6 +3232,9 @@ int cmd_route(args const& a) {
   if (emit_r5r) {
     r5r->close();
   }
+  if (emit_histograms) {
+    hist->close();
+  }
   auto const route_ms = ms_since(t_route);
   auto const json = fmt::format(
       "{{\"tool\":\"motis-accessibility\",\"format_version\":{},"
@@ -3150,7 +3251,7 @@ int cmd_route(args const& a) {
       "\"r5r_no_ttm\":{},\"cutoff_masks\":{},\"cutoff_mask_origins\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
       "finish_thread_ms\":{:.3f},\"row_init_thread_ms\":{:.3f},"
-      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}}}",
+      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}{}}}",
       h.version_, target_stops ? "stops" : "dests", egress_rounds,
       origin_from, origin_to, n_dests, dep_count, n_threads, discard,
       max_travel, static_cast<int>(max_transfers), n_queries.load(), l.load_ms_,
@@ -3167,7 +3268,11 @@ int cmd_route(args const& a) {
                                digest.sum_, digest.xor_, digest.records_,
                                digest_ns.load() / 1e6)
                  : std::string{},
-      egress_stats ? ",\"egress_stats\":" + stats.json() : std::string{});
+      egress_stats ? ",\"egress_stats\":" + stats.json() : std::string{},
+      emit_histograms
+          ? fmt::format(",\"histograms\":{{\"bytes\":{},\"thread_ms\":{:.3f}}}",
+                        hist->bytes_, hist_ns.load() / 1e6)
+          : std::string{});
   if (!timing_path.empty()) {
     auto tj = std::ofstream{timing_path};
     tj << json << '\n';
@@ -3204,6 +3309,8 @@ int main(int ac, char** av) {
       return cmd_r5r_selftest(a);
     } else if (cmd == "stream-decode") {
       return cmd_stream_decode(a);
+    } else if (cmd == "histogram-fixture") {
+      return cmd_histogram_fixture(a);
     }
     fmt::println(stderr, "unknown command {}", cmd);
     return 1;

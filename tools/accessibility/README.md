@@ -21,6 +21,7 @@ motis-accessibility connectors --data DIR (--points cells.csv | --stop-points st
 motis-accessibility direct     --data DIR --origins cells.csv --dests cells.csv --max-seconds S --radius-m R \
                                [--pedestrian-speed M/S] [--threads T] --out D.csv
 motis-accessibility stream-decode --in sparse.bin --out dense.bin
+motis-accessibility histogram-fixture --in fixture.txt --out H.bin
 motis-accessibility export-tt  --data DIR --from-unix-minutes A --to-unix-minutes B [--format csv|bin] --out DIR
 motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A.csv [--egress E.csv] [--direct D.csv] \
                                --dep-start-unix-minutes T0 [--dep-count C] [--dep-step-minutes S] --max-travel-minutes CAP \
@@ -29,7 +30,8 @@ motis-accessibility route      --data DIR --n-origins N [--n-dests M] --access A
                                [--threads T] [--pin-threads] [--reuse-state] [--range] [--discard] [--out stream.bin] [--timing-json t.json] \
                                [--egress-stats] [--row-digest] [--stream-encoding dense|sparse] \
                                [--r5r-out DIR [--percentiles P,..] [--opportunities cells.csv --opportunity-columns C,.. \
-                                --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD] [--r5r-no-ttm] [--cutoff-masks]]]
+                                --cutoffs MIN,.. [--decay step|linear:W|exponential|fixed-exponential:K|logistic:SD] [--r5r-no-ttm] [--cutoff-masks]]] \
+                               [--histograms H.bin]
 ```
 
 ### `stops`
@@ -275,6 +277,45 @@ and `analyst/decay/*.java`, `conveyal/r5` dev `500ce263`), which `r5r` wraps.
   `--data`, that `route` rejects connector minutes above 1440.
 - **Reference check:** `r5r_reference.py --stream S.bin --r5r-dir DIR ...` recomputes
   both files from a raw `--out` stream of the same run, using only the standard library.
+
+### Travel-time histograms (`route --histograms FILE`)
+
+Opt-in. Without the option, `route` writes the same outputs as before and the timing
+JSON has no `histograms` field.
+
+- **What is counted.** For each origin and destination, the number of departure
+  iterations at each whole travel minute, before any percentile is taken. Bin *m*
+  holds the iterations with a travel time of *m* minutes. Unreached iterations are not
+  binned. The cap is inclusive, so there are cap + 1 bins, 0..cap.
+- **Relation to R5.** This is the per-destination histogram of Conveyal R5
+  (`TravelTimeResult.recordHistogramIfEnabled`), which has 120 bins (0..119) and
+  truncates seconds to minutes. A *compatibility view* keeps the bins below 120: with
+  a 120-minute cap it drops bin 120, which R5 cannot hold because its travel-time
+  limit is strict. Caps above 120 have no R5 equivalent. Walks are whole minutes
+  rounded up here, so a 61-second walk is in bin 2, where R5 would put it in bin 1.
+- **Options.** Works with or without `--r5r-out` and `--out`, and also with
+  `--discard`. Incompatible with `--cutoff-masks`, which has no departure ×
+  destination table. Counts are `u16`, so at most 65,535 departures. The timing JSON
+  reports `histograms.bytes` and `histograms.thread_ms`; that time is also in
+  `write_thread_ms`.
+- **File (little-endian, no padding).**
+  - Header, 32 bytes: `char[8]` magic `VRHISTO1`, `u32` version 1, `u32` n_dests,
+    `u32` n_iterations, `u32` cap, `u32` n_bins (= cap + 1), `u32` reserved 0.
+  - Then, per origin in completion order: `u32` origin, `u32` n_iterations (the
+    denominator), `u32` n_dests, `u32` n_rows, and n_rows rows in ascending
+    destination order.
+  - Row: `u32` dest, `u16` first_bin, `u16` n_counts, `u16` counts[n_counts], for
+    bins first_bin .. first_bin + n_counts − 1. The first and last counts are
+    non-zero.
+  - Only destinations reached in at least one iteration have a row. Unreached
+    iterations = n_iterations − sum(counts); a destination without a row was never
+    reached. Every routed origin has a record, also one without rows.
+- **`histogram-fixture --in F.txt --out H.bin`** encodes hand-written iteration
+  arrays with the same per-origin encoder, for tests against independent references.
+  The input is whitespace-separated: `cap C iterations I dests D`, then per origin
+  `origin O` followed by lines `d t_0 .. t_{I-1}` (minutes 0..C, or `-` for unreached);
+  `#` starts a comment. Destinations without a line are never reached. The buffer type
+  is the one `route` uses for the cap (`u8` up to 253, else `u16`).
 
 ## Stream format (`VRTTMATX`, version 1, little-endian)
 
