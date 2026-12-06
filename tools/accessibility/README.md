@@ -347,6 +347,20 @@ walks are computed for every destination within `maxDirectTime × pedestrianSpee
 + 2 × maxMatchingDistance` straight-line distance (a bound no walk of that duration
 can exceed), so no direct walk is lost.
 
+`walkOnly: true` skips transit and the access walks: each cell is the direct walk
+(stock `one_to_many_direct`, foot profile, at the set's `pedestrianSpeed` and
+`maxMatchingDistance`) in minutes rounded up, if that is at most `maxTravelTime`
+and, when `maxDirectTime` is given, at most `maxDirectTime` seconds; otherwise the
+cell is unreachable. The walk limit (`60 × maxTravelTime`, or the smaller
+`maxDirectTime`) must not exceed `street_routing_max_direct_seconds` (422). Candidates
+are the destinations within `1.2 × limit × pedestrianSpeed + 2 × maxMatchingDistance`
+straight-line distance (a margin for OSR's per-edge rounding of durations to whole
+seconds). The value does not depend on the departure: every departure row carries
+the same walk, so percentiles equal it. All products and formats work; the transfer
+code of a reached cell is 254 and journeys have one direct leg.
+`maxTransfers`, `maxPreTransitTime`, `egressRounds` and the set's egress walks are
+not used.
+
 | `product` | `format=json` | `format=binary` / `csv` |
 |---|---|---|
 | `matrix` | rows per origin and departure: `travelTime[]` (null: unreachable), optional `transfers[]`, `egressStop[]` | binary: a `VRTTMATX` version-1 stream as `route --out` writes it |

@@ -6741,7 +6741,19 @@ components:
           description: |
             maximum direct walk in seconds (0: no direct walk). Defaults to `maxPreTransitTime`.
             Limited by server config variable `street_routing_max_direct_seconds`.
+            With `walkOnly`: optional (> 0), further limits the walk; defaults to `60 * maxTravelTime`.
           type: integer
+        walkOnly:
+          description: |
+            walking only: no transit and no access walks. Each cell is the direct street walk
+            (foot profile, at the destination set's `pedestrianSpeed` and `maxMatchingDistance`)
+            in minutes rounded up, if at most `maxTravelTime` (and `maxDirectTime` seconds when
+            given); otherwise unreachable. The walk limit must not exceed the server config variable
+            `street_routing_max_direct_seconds` (422). The value does not depend on the departure:
+            every departure carries the same walk. All products work; transfer code 254 (direct walk).
+            `maxTransfers`, `maxPreTransitTime` and `egressRounds` are not used.
+          type: boolean
+          default: false
         journeyTree:
           type: string
           enum: ["scan", "native"]

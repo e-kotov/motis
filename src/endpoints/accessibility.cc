@@ -707,6 +707,28 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       direct_s,
       static_cast<std::int64_t>(limits.street_routing_max_direct_seconds_));
   auto const egress_rounds = string(body, "egressRounds", "transit");
+  // Walking only: no transit search and no access walks; every cell is the
+  // direct street walk (stock one_to_many_direct at the set's walking speed)
+  // if its rounded-up minutes are within maxTravelTime, and within
+  // maxDirectTime when that is given. The value does not depend on the
+  // departure, so every departure row carries the same walk.
+  auto const walk_only = boolean(body, "walkOnly", false);
+  auto walk_s = std::int64_t{0};
+  if (walk_only) {
+    auto const explicit_direct = integer(body, "maxDirectTime");
+    utl::verify<net::bad_request_exception>(
+        !explicit_direct.has_value() || *explicit_direct > 0,
+        "walkOnly needs maxDirectTime > 0 (or none: maxTravelTime limits the "
+        "walk)");
+    walk_s = std::min(max_travel * 60, explicit_direct.value_or(max_travel * 60));
+    utl::verify<net::too_many_exception>(
+        walk_s <= static_cast<std::int64_t>(
+                      limits.street_routing_max_direct_seconds_),
+        "walkOnly: a walk of {} s exceeds the limit of {} s "
+        "(street_routing_max_direct_seconds in config.yml); lower "
+        "maxTravelTime or maxDirectTime",
+        walk_s, limits.street_routing_max_direct_seconds_);
+  }
   utl::verify<net::bad_request_exception>(
       egress_rounds == "transit" || egress_rounds == "all",
       "egressRounds must be transit or all");
@@ -788,14 +810,25 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   for (auto const& c : origins) {
     origin_places.emplace_back(osr::location{c, osr::kNoLevel});
   }
-  auto const access = connectors_before(
-      routing_, origin_places, osr::direction::kForward,
-      std::chrono::seconds{max_pre}, set->max_matching_distance_, params,
-      deadline, lim.max_request_seconds_, "access walks of the origins");
+  auto const access =
+      walk_only ? std::vector<std::vector<acc::point_connector>>(
+                      origin_places.size())
+                : connectors_before(
+                      routing_, origin_places, osr::direction::kForward,
+                      std::chrono::seconds{max_pre},
+                      set->max_matching_distance_, params, deadline,
+                      lim.max_request_seconds_, "access walks of the origins");
   // A direct walk of at most max_direct seconds cannot cover more than
   // speed * max_direct meters between the matched points; each point lies
   // within the matching distance of its match.
-  auto const radius = static_cast<double>(max_direct) * set->pedestrian_speed_ +
+  // Walking only: OSR rounds the duration of each edge to whole seconds, so a
+  // walk may cover slightly more than speed * duration; the radius keeps a
+  // 20 % margin against that.
+  auto const direct_limit = walk_only ? walk_s : max_direct;
+  auto const radius =
+      walk_only ? static_cast<double>(walk_s) * set->pedestrian_speed_ * 1.2 +
+                      2.0 * set->max_matching_distance_ + 1.0
+                : static_cast<double>(max_direct) * set->pedestrian_speed_ +
                       2.0 * set->max_matching_distance_ + 1.0;
 
   auto const settings = acc::search_settings{
@@ -913,10 +946,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       }
       direct_dest.clear();
       direct_min.clear();
-      if (max_direct > 0) {
+      if (direct_limit > 0) {
         for (auto const& [d, m] : acc::compute_direct(
                  routing_, origins[o], set->coords_,
-                 static_cast<double>(max_direct), radius,
+                 static_cast<double>(direct_limit), radius,
                  set->max_matching_distance_, params)) {
           direct_dest.push_back(d);
           direct_min.push_back(m);
