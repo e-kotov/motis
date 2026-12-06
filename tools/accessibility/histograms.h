@@ -153,8 +153,9 @@ inline std::string encode_fixture(std::string const& text) {
   auto const cap = expect("cap");
   auto const n_it = expect("iterations");
   auto const n_dests = expect("dests");
-  if (cap > 1440U || n_it == 0U) {
-    throw std::runtime_error("fixture: cap must be <= 1440, iterations >= 1");
+  if (cap > 1440U || n_it == 0U || n_it > kMaxIterations) {
+    throw std::runtime_error(
+        "fixture: cap must be <= 1440, iterations in 1..65535");
   }
   auto out = file_header(n_dests, n_it, cap);
   auto s = scratch{};
@@ -172,8 +173,9 @@ inline std::string encode_fixture(std::string const& text) {
     while (in >> tok) {
       if (tok == "origin") {
         flush();
-        if (!(in >> origin) || origin < 0) {
-          throw std::runtime_error("fixture: bad origin");
+        if (!(in >> origin) || origin < 0 ||
+            origin > std::numeric_limits<std::uint32_t>::max()) {
+          throw std::runtime_error("fixture: origin must be in 0..2^32-1");
         }
         buf.assign(static_cast<std::size_t>(n_it) * n_dests, kUnreachable);
         continue;

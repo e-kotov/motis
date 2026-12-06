@@ -293,6 +293,11 @@ JSON has no `histograms` field.
   a 120-minute cap it drops bin 120, which R5 cannot hold because its travel-time
   limit is strict. Caps above 120 have no R5 equivalent. Walks are whole minutes
   rounded up here, so a 61-second walk is in bin 2, where R5 would put it in bin 1.
+- **Distinct outputs.** `route` rejects (exit 2, before opening any output) two
+  outputs that are the same file: `--out`, `--r5r-out` (`ttm.bin`,
+  `accessibility.csv`), `--histograms` and `--timing-json`, compared as absolute
+  paths with symlinks resolved and, for existing files, by file identity (hard
+  links).
 - **Options.** Works with or without `--r5r-out` and `--out`, and also with
   `--discard`. Incompatible with `--cutoff-masks`, which has no departure ×
   destination table. Counts are `u16`, so at most 65,535 departures. The timing JSON
@@ -315,7 +320,9 @@ JSON has no `histograms` field.
   The input is whitespace-separated: `cap C iterations I dests D`, then per origin
   `origin O` followed by lines `d t_0 .. t_{I-1}` (minutes 0..C, or `-` for unreached);
   `#` starts a comment. Destinations without a line are never reached. The buffer type
-  is the one `route` uses for the cap (`u8` up to 253, else `u16`).
+  is the one `route` uses for the cap (`u8` up to 253, else `u16`). Iterations must be
+  1..65,535 and origins 0..2³² − 1; anything else is rejected (exit 2), also in a
+  fixture without origins.
 
 ## Stream format (`VRTTMATX`, version 1, little-endian)
 

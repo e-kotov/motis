@@ -2592,6 +2592,29 @@ bool encode_bitmap(std::vector<T> const& tt,
   return true;
 }
 
+// Rejects two outputs of one command that are the same file: the same
+// absolute, lexically normalised path after resolving the symlinks of its
+// existing part, or, for existing files, the same file (hard links). Called
+// before any output is opened, so a rejected command writes nothing.
+void check_distinct_outputs(
+    std::vector<std::pair<std::string, fs::path>> const& outputs) {
+  auto resolved = std::vector<fs::path>{};
+  for (auto const& [name, p] : outputs) {
+    resolved.push_back(fs::weakly_canonical(fs::absolute(p)));
+  }
+  for (auto i = 0U; i != outputs.size(); ++i) {
+    for (auto j = i + 1U; j != outputs.size(); ++j) {
+      auto ec = std::error_code{};
+      if (resolved[i] == resolved[j] ||
+          fs::equivalent(outputs[i].second, outputs[j].second, ec)) {
+        throw std::runtime_error(
+            fmt::format("{} and {} are the same file ({})", outputs[i].first,
+                        outputs[j].first, resolved[i].string()));
+      }
+    }
+  }
+}
+
 struct stream_header {
   char magic_[8]{'V', 'R', 'T', 'T', 'M', 'A', 'T', 'X'};
   std::uint32_t version_{kFormatVersion};
@@ -2808,6 +2831,28 @@ int cmd_route(args const& a) {
         "--with-egress-stop / --egress-stats / --row-digest / --histograms, "
         "and at most {} departures",
         cutoff_masks::kMaxDepartures));
+  }
+  {
+    // every file this command writes, before any of them is opened
+    auto outputs = std::vector<std::pair<std::string, fs::path>>{};
+    if (!out_path.empty()) {
+      outputs.emplace_back("--out", out_path);
+    }
+    if (emit_r5r) {
+      if (!r5r_no_ttm) {
+        outputs.emplace_back("--r5r-out ttm.bin",
+                             fs::path{r5r_dir} / "ttm.bin");
+      }
+      outputs.emplace_back("--r5r-out accessibility.csv",
+                           fs::path{r5r_dir} / "accessibility.csv");
+    }
+    if (emit_histograms) {
+      outputs.emplace_back("--histograms", histograms_path);
+    }
+    if (!timing_path.empty()) {
+      outputs.emplace_back("--timing-json", timing_path);
+    }
+    check_distinct_outputs(outputs);
   }
 
   auto const t_conn = clock_t_::now();
