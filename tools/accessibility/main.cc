@@ -73,7 +73,7 @@
 #include "motis/rental_options.h"
 #include "motis/timetable/modes_to_clasz_mask.h"
 
-#include "histograms.h"
+#include "route_extensions.h"
 
 namespace fs = std::filesystem;
 namespace n = nigiri;
@@ -1953,61 +1953,20 @@ int cmd_r5r_selftest(args const& a) {
 }
 
 // ------------------------------------------- travel-time histograms
-// route --histograms FILE: per origin and destination, the number of departure
-// iterations at each whole travel minute 0..cap (histograms.h has the format).
-struct histogram_output {
-  histogram_output(fs::path const& path,
-                   std::uint32_t const n_dests,
-                   std::uint32_t const n_iterations,
-                   std::uint32_t const cap)
-      : n_dests_{n_dests}, n_iterations_{n_iterations}, cap_{cap} {
-    out_.open(path, std::ios::binary);
-    if (!out_) {
-      throw std::runtime_error(
-          fmt::format("--histograms: cannot open {}", path.string()));
-    }
-    auto const h = histograms::file_header(n_dests, n_iterations, cap);
-    out_.write(h.data(), static_cast<std::streamsize>(h.size()));
-  }
+// route --histograms (histogram_writer.cc). The routing worker reaches the
+// writer through this pointer and a compile-time hook type instead of a
+// lambda capture, so that the worker instantiation without histograms has the
+// same captures, and code, as before the option existed.
+motis_accessibility::histogram_writer* g_histograms = nullptr;
 
-  // buf: n_iterations x n_dests travel minutes (iteration-major). Out of
-  // line, with per-thread buffers here, so that the routing worker gains only
-  // a call (and only in its --histograms instantiation): inlined, the encoder
-  // changed the code generated for the worker's egress loop and slowed it
-  // with the option off.
+struct histogram_hook {
+  static constexpr bool value = true;
   template <typename T>
-  [[gnu::noinline]] void origin(std::uint32_t const o,
-                                T const* buf,
-                                T const unreachable) {
-    auto const t0 = clock_t_::now();
-    thread_local auto s = histograms::scratch{};
-    thread_local auto rec = std::string{};
-    rec.clear();
-    histograms::encode_origin(o, buf, n_iterations_, n_dests_, unreachable,
-                              cap_, s, rec);
-    {
-      auto const lock = std::lock_guard{mutex_};
-      out_.write(rec.data(), static_cast<std::streamsize>(rec.size()));
-      bytes_ += rec.size();
-    }
-    ns_ += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t_::now() -
-                                                             t0)
-            .count());
+  [[gnu::noinline]] static void call(std::uint32_t const o,
+                                     T const* buf,
+                                     T const unreachable) {
+    motis_accessibility::histogram_origin(*g_histograms, o, buf, unreachable);
   }
-
-  void close() {
-    out_.close();
-    if (!out_) {
-      throw std::runtime_error("--histograms: write failed");
-    }
-  }
-
-  std::uint32_t n_dests_, n_iterations_, cap_;
-  std::ofstream out_;
-  std::mutex mutex_;
-  std::uint64_t bytes_{histograms::kHeaderBytes};
-  std::atomic_uint64_t ns_{0U};
 };
 
 // histogram-fixture --in F.txt --out H.bin: encodes hand-written iteration
@@ -2017,19 +1976,7 @@ int cmd_histogram_fixture(args const& a) {
   auto const in_path = a.str("in");
   auto const out_path = a.str("out");
   a.check_all_used();
-  auto in = std::ifstream{in_path};
-  if (!in) {
-    throw std::runtime_error(fmt::format("cannot open {}", in_path));
-  }
-  auto const text = std::string{std::istreambuf_iterator<char>{in},
-                                std::istreambuf_iterator<char>{}};
-  auto const bytes = histograms::encode_fixture(text);
-  auto out = std::ofstream{out_path, std::ios::binary};
-  out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-  out.close();
-  if (!out) {
-    throw std::runtime_error("write failed");
-  }
+  motis_accessibility::write_histogram_fixture(in_path, out_path);
   return 0;
 }
 
@@ -2592,125 +2539,6 @@ bool encode_bitmap(std::vector<T> const& tt,
   return true;
 }
 
-// The path a file operation on p reaches: absolute, with every symlink
-// followed, also where the link or its target does not exist yet (a dangling
-// link is resolved to the path its target would have), and "." / ".."
-// applied after resolving what precedes them. At most 40 links.
-fs::path resolve_path(fs::path const& p) {
-  auto const abs = fs::absolute(p);
-  auto rest = std::vector<fs::path>{};  // components still to resolve, reversed
-  for (auto const& c : abs.relative_path()) {
-    rest.push_back(c);
-  }
-  std::reverse(begin(rest), end(rest));
-  auto out = abs.root_path();
-  auto links = 0;
-  while (!rest.empty()) {
-    auto const c = rest.back();
-    rest.pop_back();
-    if (c.empty() || c == ".") {
-      continue;
-    }
-    if (c == "..") {
-      out = out.parent_path();
-      continue;
-    }
-    auto const next = out / c;
-    auto ec = std::error_code{};
-    if (!fs::is_symlink(fs::symlink_status(next, ec)) || ec) {
-      out = next;
-      continue;
-    }
-    if (++links > 40) {
-      throw std::runtime_error(
-          fmt::format("{}: too many levels of symbolic links", p.string()));
-    }
-    auto const target = fs::read_symlink(next);
-    auto const rel = target.relative_path();
-    auto const parts = std::vector<fs::path>(rel.begin(), rel.end());
-    rest.insert(end(rest), parts.rbegin(), parts.rend());
-    if (target.is_absolute()) {
-      out = target.root_path();
-    }
-  }
-  return out;
-}
-
-bool is_within(fs::path const& p, fs::path const& dir) {
-  auto const [d, q] = std::mismatch(dir.begin(), dir.end(), p.begin(), p.end());
-  return d == dir.end();
-}
-
-// Rejects, before any output is opened (so a rejected command writes
-// nothing), an output that is the same file as another output or as an input:
-// the same resolve_path(), or, for existing files, the same file (hard
-// links). Input directories (--data) count with every file below them,
-// symlinks followed, and an output anywhere below such a directory or below
-// a symlinked directory in it is rejected too.
-void check_route_files(
-    std::vector<std::pair<std::string, fs::path>> const& outputs,
-    std::vector<std::pair<std::string, fs::path>> inputs,
-    std::vector<std::pair<std::string, fs::path>> const& input_dirs) {
-  constexpr auto kMaxEntries = 100'000;
-  auto roots = std::vector<std::pair<std::string, fs::path>>{};
-  for (auto const& [name, dir] : input_dirs) {
-    roots.emplace_back(name, resolve_path(dir));
-    auto n = 0;
-    for (auto it = fs::recursive_directory_iterator{
-             dir, fs::directory_options::follow_directory_symlink};
-         it != fs::recursive_directory_iterator{}; ++it) {
-      if (++n > kMaxEntries) {
-        throw std::runtime_error(
-            fmt::format("{}: more than {} entries", name, kMaxEntries));
-      }
-      auto const rel = it->path().lexically_relative(dir).string();
-      if (it->is_symlink() && it->is_directory()) {
-        roots.emplace_back(fmt::format("{} {}", name, rel),
-                           resolve_path(it->path()));
-      }
-      inputs.emplace_back(fmt::format("{} {}", name, rel), it->path());
-    }
-  }
-  auto const res = [](auto const& v) {
-    auto r = std::vector<fs::path>{};
-    for (auto const& [name, p] : v) {
-      r.push_back(resolve_path(p));
-    }
-    return r;
-  };
-  auto const out_res = res(outputs);
-  auto const in_res = res(inputs);
-  auto const same = [](fs::path const& ra, fs::path const& a,
-                       fs::path const& rb, fs::path const& b) {
-    auto ec = std::error_code{};
-    return ra == rb || fs::equivalent(a, b, ec);
-  };
-  for (auto i = 0U; i != outputs.size(); ++i) {
-    auto const& [name, p] = outputs[i];
-    for (auto j = i + 1U; j != outputs.size(); ++j) {
-      if (same(out_res[i], p, out_res[j], outputs[j].second)) {
-        throw std::runtime_error(fmt::format("{} and {} are the same file ({})",
-                                             name, outputs[j].first,
-                                             out_res[i].string()));
-      }
-    }
-    for (auto j = 0U; j != inputs.size(); ++j) {
-      if (same(out_res[i], p, in_res[j], inputs[j].second)) {
-        throw std::runtime_error(fmt::format(
-            "output {} and input {} are the same file ({})", name,
-            inputs[j].first, out_res[i].string()));
-      }
-    }
-    for (auto const& [root_name, root] : roots) {
-      if (is_within(out_res[i], root)) {
-        throw std::runtime_error(
-            fmt::format("output {} is inside the input directory {} ({})",
-                        name, root_name, out_res[i].string()));
-      }
-    }
-  }
-}
-
 struct stream_header {
   char magic_[8]{'V', 'R', 'T', 'T', 'M', 'A', 'T', 'X'};
   std::uint32_t version_{kFormatVersion};
@@ -2883,10 +2711,11 @@ int cmd_route(args const& a) {
   if (out_path.empty() && !emit_r5r && !emit_histograms) {
     throw std::runtime_error("missing --out (or --r5r-out, --histograms)");
   }
-  if (emit_histograms && dep_count > histograms::kMaxIterations) {
+  if (emit_histograms &&
+      dep_count > motis_accessibility::kHistogramMaxIterations) {
     throw std::runtime_error(
         fmt::format("--histograms counts are u16: at most {} departures",
-                    histograms::kMaxIterations));
+                    motis_accessibility::kHistogramMaxIterations));
   }
   auto percentiles = std::vector<int>{};
   auto cutoffs_min = std::vector<int>{};
@@ -2930,7 +2759,7 @@ int cmd_route(args const& a) {
   }
   {
     // every file this command writes, before any of them is opened,
-    auto outputs = std::vector<std::pair<std::string, fs::path>>{};
+    auto outputs = motis_accessibility::named_paths{};
     if (!out_path.empty()) {
       outputs.emplace_back("--out", out_path);
     }
@@ -2949,15 +2778,15 @@ int cmd_route(args const& a) {
       outputs.emplace_back("--timing-json", timing_path);
     }
     // and every file it reads (looked up without marking options as used)
-    auto inputs = std::vector<std::pair<std::string, fs::path>>{};
+    auto inputs = motis_accessibility::named_paths{};
     for (auto const* const k :
          {"access", "egress", "direct", "opportunities"}) {
       if (auto const it = a.kv_.find(k); it != end(a.kv_)) {
         inputs.emplace_back(fmt::format("--{}", k), it->second);
       }
     }
-    check_route_files(outputs, std::move(inputs),
-                      {{"--data", fs::path{a.str("data")}}});
+    motis_accessibility::check_route_files(
+        outputs, std::move(inputs), {{"--data", fs::path{a.str("data")}}});
   }
 
   auto const t_conn = clock_t_::now();
@@ -3047,21 +2876,23 @@ int cmd_route(args const& a) {
                 decay_spec, opportunities.values_, opportunities.names_,
                 !r5r_no_ttm);
   }
-  auto hist = std::optional<histogram_output>{};
+  auto hist = motis_accessibility::histogram_writer_ptr{};
   if (emit_histograms) {
-    hist.emplace(histograms_path, n_dests, dep_count, max_travel);
+    hist = motis_accessibility::open_histograms(histograms_path, n_dests,
+                                                dep_count, max_travel);
   }
+  g_histograms = hist.get();
 
   // The travel-time buffer uses the narrowest record type (u8 for caps <= 253,
   // else u16): the egress loop is memory-bound and a u16 buffer slowed it by
   // ~70 %. The stats tag selects, at compile time, whether the egress loop
   // counts its work (--egress-stats); without it the loop has no counters.
-  // The histogram tag likewise compiles the --histograms call in or out.
+  // The histogram hook likewise compiles the --histograms call in
+  // (histogram_hook) or out (std::false_type), without a capture.
   auto worker_t = [&](auto const type_tag, auto const stats_tag,
-                      auto const hist_tag) {
+                      auto const hist_hook) {
     using tt_t = std::decay_t<decltype(type_tag)>;
     constexpr auto kStats = decltype(stats_tag)::value;
-    constexpr auto kHist = decltype(hist_tag)::value;
     auto rctx = reuse_ctx{};
     auto range_out = n::routing::raptor_state{};
     constexpr auto kUnreachableT = std::numeric_limits<tt_t>::max();
@@ -3308,8 +3139,8 @@ int cmd_route(args const& a) {
       } else if (emit_r5r) {
         r5r->origin(o, tt_buf.data(), kUnreachableT);
       }
-      if constexpr (kHist) {
-        hist->origin(o, tt_buf.data(), kUnreachableT);
+      if constexpr (decltype(hist_hook)::value) {
+        decltype(hist_hook)::call(o, tt_buf.data(), kUnreachableT);
       }
       if (!discard && write_stream) {
         auto const bitmap =
@@ -3354,15 +3185,15 @@ int cmd_route(args const& a) {
   };
   auto worker = [&]() {
     auto const run = [&](auto const type_tag) {
-      auto const with_stats = [&](auto const hist_tag) {
+      auto const with_stats = [&](auto const hist_hook) {
         if (egress_stats) {
-          worker_t(type_tag, std::true_type{}, hist_tag);
+          worker_t(type_tag, std::true_type{}, hist_hook);
         } else {
-          worker_t(type_tag, std::false_type{}, hist_tag);
+          worker_t(type_tag, std::false_type{}, hist_hook);
         }
       };
       if (emit_histograms) {
-        with_stats(std::true_type{});
+        with_stats(histogram_hook{});
       } else {
         with_stats(std::false_type{});
       }
@@ -3395,7 +3226,7 @@ int cmd_route(args const& a) {
     r5r->close();
   }
   if (emit_histograms) {
-    hist->close();
+    motis_accessibility::close_histograms(*hist);
   }
   auto const route_ms = ms_since(t_route);
   auto const json = fmt::format(
@@ -3433,7 +3264,8 @@ int cmd_route(args const& a) {
       egress_stats ? ",\"egress_stats\":" + stats.json() : std::string{},
       emit_histograms
           ? fmt::format(",\"histograms\":{{\"bytes\":{},\"thread_ms\":{:.3f}}}",
-                        hist->bytes_, hist->ns_.load() / 1e6)
+                        motis_accessibility::histogram_bytes(*hist),
+                        motis_accessibility::histogram_thread_ms(*hist))
           : std::string{});
   if (!timing_path.empty()) {
     auto tj = std::ofstream{timing_path};

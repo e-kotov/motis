@@ -195,13 +195,18 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "AppleClang")
 endif()
 
 # --- ACCESSIBILITY BATCH (offline many-origin adapter, tools/accessibility) ---
-add_executable(motis-accessibility tools/accessibility/main.cc)
+add_executable(motis-accessibility tools/accessibility/main.cc
+                                   tools/accessibility/histogram_writer.cc
+                                   tools/accessibility/route_files.cc)
 target_compile_features(motis-accessibility PUBLIC cxx_std_23)
 target_link_libraries(motis-accessibility motislib ianatzdb-res)
 # Pin code placement of this tool's own objects (see tools/accessibility/README.md,
 # "Speed with the option off"); MOTIS and its dependencies keep their flags.
-target_compile_options(motis-accessibility PRIVATE -falign-functions=64
-                                                   -falign-loops=64)
+option(MOTIS_ACCESSIBILITY_ALIGN "64-byte code alignment for motis-accessibility" ON)
+if(MOTIS_ACCESSIBILITY_ALIGN AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(motis-accessibility PRIVATE -falign-functions=64
+                                                     -falign-loops=64)
+endif()
 
 # --- TEST ---
 add_library(motis-generated INTERFACE)
