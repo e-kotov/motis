@@ -6756,6 +6756,18 @@ components:
             `all`: also origin -> stop -> destination on foot (transfer code 253)
           type: string
           default: transit
+        experimentalRules:
+          description: |
+            Experimental, off by default; names of rules to apply (any of):
+            `boardSlack60`: a vehicle is boardable only if it departs more than 60 s after the
+            time the traveller is ready at the stop (in whole minutes: at least 2 minutes after
+            it), at every boarding; MOTIS's transfer times and footpaths are unchanged.
+            `floorWalks`: access, egress and direct walks cost floor(seconds / 60) minutes instead
+            of the rounded-up minutes; which walks exist does not change.
+            `boardSlack60` is not available for `journeys`.
+          type: array
+          items:
+            type: string
         product:
           description: "`matrix` (default), `percentiles`, `accessibility` or `journeys`"
           type: string

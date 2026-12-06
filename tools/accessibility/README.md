@@ -58,12 +58,16 @@ Runs stock `motis::ep::routing::get_offsets` (WALK, FOOT, OSM) and writes
   stops.
 - `--dir forward` gives access; `--dir backward` gives egress, the direction used by
   the one-to-many endpoint.
+- `--seconds` (with `--points`) adds a fourth column, the exact osr walk seconds of
+  the row: `point,stop,minutes,seconds`, with `minutes = ceil(seconds / 60)`. The
+  rows are the same.
 
 ### `direct`
 
 Runs stock `one_to_many_direct` (WALK) to every destination within `--radius-m`
 straight-line distance. Output: `point,stop,minutes`, where `stop` holds the
-destination index.
+destination index. `--seconds` adds the exact osr seconds as a fourth column, as
+for `connectors`.
 
 ### `export-tt`
 
@@ -392,6 +396,62 @@ Memory: each server worker thread keeps one work area per travel-time cell width
 (8-bit for `maxTravelTime` up to 253, 16-bit above) for its lifetime, each with a
 Nigiri search state and a journey context. Label sharing in the journey context
 adds about 256 bytes per timetable location (`2 × (kMaxTransfers + 2) × 8`).
+
+### Experimental rules (`experimentalRules`, `route --experimental-rules`)
+
+Off by default. Two rules move the search towards R5's scheduled search; together
+they are not R5's search (see the limits below), so the names describe the rules,
+not the engine. The endpoint takes `"experimentalRules": ["boardSlack60",
+"floorWalks"]`; `route` takes `--experimental-rules boardSlack60,floorWalks`.
+Either rule can be used alone.
+
+- **`boardSlack60`.** A vehicle can be boarded only if it departs more than 60 s
+  after the time the traveller is ready at the stop (R5's
+  `departure > ready + 60 s`). Ready times are whole minutes, the floor of the exact
+  time, so the test is `departure >= ready + 2` minutes. It applies at every
+  boarding: after the access walk, after a same-stop transfer and after a
+  footpath. MOTIS's own transfers are unchanged: the ready time after a vehicle
+  arrival at the same stop still includes the stop's minimum transfer time, so a
+  same-stop change needs `departure >= arrival + transfer time + 2`. Footpaths keep
+  their durations. Stored arrivals do not change, so egress walks, the travel-time
+  cap and the comparison between rounds are as without the rule.
+- **`floorWalks`.** Access, egress and direct walks cost `floor(seconds / 60)`
+  minutes of the exact osr walk instead of `ceil(seconds / 60)`. Which walks exist
+  does not change: they are admitted as without the rule (osr's walk within the
+  time limit). Per stop and point the shortest walk is used. The endpoint computes
+  the floored egress walks of a stored set on its first use with this rule and
+  keeps them while the set is stored. `route` needs the connector files of
+  `connectors --seconds` and `direct --seconds`.
+
+Where the rules act:
+- `floorWalks` changes only the inputs of the search (the access offsets, the egress
+  and direct-walk minutes).
+- `boardSlack60` changes the boarding test inside Nigiri's RAPTOR (`raptor`'s
+  `BoardSlack` template parameter, 0 by default). It cannot be expressed by adding
+  2 minutes to the access offsets and footpaths: those times are also stored
+  arrivals. Nigiri's one-to-all arrival of a round is the earlier of the vehicle
+  arrival and the arrival after a transfer or footpath, and round 0 holds the access
+  arrivals. Shifting them would delay the egress walk after a footpath by 2 minutes
+  and change which rounds count for a stop (a vehicle arrival 1 minute after an
+  access arrival would wrongly count as an improvement).
+- The search with the slack is compiled only in
+  `src/accessibility/search_board_slack.cc`. The stock search is compiled as
+  without the rule. A second instantiation in the stock search's files would change
+  how that search is inlined.
+
+Restrictions: `boardSlack60` is not available for journeys (400). `route` needs
+`--reuse-state` or `--range`, and does not support `--journeys` or
+`--egress-stats` with it. With rules, the JSON response head and `route`'s
+timing JSON name them (`experimentalRules`, `experimental_rules`); without rules
+every output is unchanged.
+
+Limits:
+- These two rules alone are not R5. A walk along a footpath can still be followed by
+  an egress walk; R5 propagates to destinations only from arrivals by vehicle.
+  Transfers are MOTIS's footpaths and same-stop minimum transfer times, not R5's
+  stop-to-stop street transfers.
+- The cap stays inclusive (`travel time <= maxTravelTime`); R5's is strict.
+- Event times are Nigiri's whole minutes.
 
 ## Stream format (`VRTTMATX`, version 1, little-endian)
 
