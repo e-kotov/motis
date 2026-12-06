@@ -293,34 +293,44 @@ JSON has no `histograms` field.
   a 120-minute cap it drops bin 120, which R5 cannot hold because its travel-time
   limit is strict. Caps above 120 have no R5 equivalent. Walks are whole minutes
   rounded up here, so a 61-second walk is in bin 2, where R5 would put it in bin 1.
-- **Speed with the option off, and why this tool is built with code alignment.** The
-  histogram call is compiled out of the routing worker when the option is off, but
-  adding the option changes how the compiler generates and places the tool's routing
-  code (the worker and the Nigiri RAPTOR instantiations in `main.cc`), and this code's
-  speed depends strongly on placement: the same worker machine code ran its egress loop
-  in 24.8 or 33.8 worker-seconds in two builds. Without fixed alignment, on the EE
-  1,000-origin sample (16,630 destinations, 8 threads, 20 repetitions in shuffled
-  order, two independent base builds), the option-off routing wall time was 7–14 %
-  above the code before histograms. With `-falign-functions=64 -falign-loops=64` on
-  every arm, the one-sided 95 % upper bound of that difference, net of the
-  build-to-build A/A, was +0.19 % (120 departures) and +1.3 % / +1.7 % (one departure),
-  and the option cost about 3–4 % when on. `CMakeLists.txt` therefore adds these two
-  flags to the `motis-accessibility` target only (its own objects); MOTIS, Nigiri and
-  the other dependencies keep their flags. Against the code before histograms built
-  as before (default flags, two independent builds), this tool as now built measured
-  one-sided 95 % upper bounds of +0.16 % (120 departures), +4.1 % (1 departure,
-  `--reuse-state`) and +2.4 % (1 departure, `--range`) for the option-off routing wall
-  time. The one-departure difference, about 2–3 ms per 1,000-origin run, lies in the
-  per-origin reduction and egress loops. With the option on, the tool took about 3 %
-  longer than with it off.
+- **Cost, measured.** The histogram code is in `histogram_writer.cc`, and the
+  routing worker reaches it through a compile-time hook, so the worker built without
+  histograms does not contain the call. The compiler still generates somewhat
+  different code for that worker and for the per-origin reduction than before the
+  option existed, because `main.cc` now also instantiates the worker with
+  histograms; and the speed of this code depends strongly on its placement (the
+  same worker machine code ran its egress loop in 24.8 or 33.8 worker-seconds in
+  two builds). `CMakeLists.txt` therefore builds the tool's own objects, and only
+  those, with `-falign-functions=64 -falign-loops=64` (GCC and Clang;
+  `-DMOTIS_ACCESSIBILITY_ALIGN=OFF` switches it off).
+  - Benchmark: EE 1,000-origin sample, 16,630 destinations, cap 120, 8 threads; 120
+    departures (07:00–08:59, p10–p90) and one departure (07:30, p50, with
+    `--reuse-state` and with `--range`); 20 repetitions in shuffled order; two
+    independent default-flag builds of the code before histograms as the
+    reference. Statistic: one-sided 95 % bootstrap upper bound of the option-off
+    routing wall time (`route_wall_ms`) relative to the reference, net of the
+    build-to-build A/A difference. Margins stated beforehand: 1 % (120 departures),
+    3 % (one departure).
+  - Result for this build: +0.14 % with 120 departures (passes); +3.8 % and +3.9 %
+    with one departure, with `--reuse-state` and with `--range` (fails the 3 % margin;
+    medians +2.8 % and +2.4 %, about 2–3 ms per 1,000-origin run, in the per-origin
+    reduction and egress loops). Without the alignment flags the option-off path
+    was 7.6 % slower with 120 departures.
+  - With the option on: about 3 % longer than with it off (120 departures: 9.61 s
+    against 9.32 s routing wall; one departure: 3–4 %). Peak memory 237 MiB on
+    against 220 MiB off with 120 departures (184 against 180 MiB with one). The
+    histogram file has 20,968,908 bytes for 120 departures and 1,230,372 bytes for
+    one (dense 120-bin `int32` storage would take about 8 GB).
 - **Outputs never overwrite each other or an input.** `route` rejects (exit 2,
   before opening any output) an output that is the same file as another output or
-  as an input. Outputs: `--out`, `--r5r-out` (`ttm.bin`, `accessibility.csv`),
-  `--histograms` and `--timing-json`. Inputs: `--access`, `--egress`, `--direct`,
-  `--opportunities`, and every file below `--data` (symlinks followed); an output
-  anywhere below `--data`, or below a directory symlinked from it, is rejected
-  too. Paths are compared after following every symlink, also dangling ones and
-  chains (at most 40 links), and existing files also by identity (hard links).
+  as an existing input. Outputs: `--out`, `--r5r-out` (`ttm.bin`,
+  `accessibility.csv`), `--histograms` and `--timing-json`. Inputs: `--access`,
+  `--egress`, `--direct`, `--opportunities`, and every file and directory below
+  `--data` (symlinks followed). A brand-new file inside `--data` is allowed. Paths
+  are compared after following every symlink, also dangling ones and chains (at
+  most 40 links); existing files also by identity (hard links); and paths that
+  differ only in letter case are rejected too, because they are one file on a
+  case-insensitive file system.
 - **Options.** Works with or without `--r5r-out` and `--out`, and also with
   `--discard`. Incompatible with `--cutoff-masks`, which has no departure ×
   destination table. Counts are `u16`, so at most 65,535 departures. The timing JSON
