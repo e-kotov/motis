@@ -1970,19 +1970,29 @@ struct histogram_output {
     out_.write(h.data(), static_cast<std::streamsize>(h.size()));
   }
 
-  // buf: n_iterations x n_dests travel minutes (iteration-major)
+  // buf: n_iterations x n_dests travel minutes (iteration-major). Out of
+  // line, with per-thread buffers here, so that the routing worker gains only
+  // a call: inlined, the encoder changed the code generated for the worker's
+  // egress loop and slowed it with the option off.
   template <typename T>
-  void origin(std::uint32_t const o,
-              T const* buf,
-              T const unreachable,
-              histograms::scratch& s,
-              std::string& rec) {
+  [[gnu::noinline]] void origin(std::uint32_t const o,
+                                T const* buf,
+                                T const unreachable) {
+    auto const t0 = clock_t_::now();
+    thread_local auto s = histograms::scratch{};
+    thread_local auto rec = std::string{};
     rec.clear();
     histograms::encode_origin(o, buf, n_iterations_, n_dests_, unreachable,
                               cap_, s, rec);
-    auto const lock = std::lock_guard{mutex_};
-    out_.write(rec.data(), static_cast<std::streamsize>(rec.size()));
-    bytes_ += rec.size();
+    {
+      auto const lock = std::lock_guard{mutex_};
+      out_.write(rec.data(), static_cast<std::streamsize>(rec.size()));
+      bytes_ += rec.size();
+    }
+    ns_ += static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(clock_t_::now() -
+                                                             t0)
+            .count());
   }
 
   void close() {
@@ -1996,6 +2006,7 @@ struct histogram_output {
   std::ofstream out_;
   std::mutex mutex_;
   std::uint64_t bytes_{histograms::kHeaderBytes};
+  std::atomic_uint64_t ns_{0U};
 };
 
 // histogram-fixture --in F.txt --out H.bin: encodes hand-written iteration
@@ -2886,7 +2897,6 @@ int cmd_route(args const& a) {
                 !r5r_no_ttm);
   }
   auto hist = std::optional<histogram_output>{};
-  auto hist_ns = std::atomic_uint64_t{0U};
   if (emit_histograms) {
     hist.emplace(histograms_path, n_dests, dep_count, max_travel);
   }
@@ -2916,9 +2926,6 @@ int cmd_route(args const& a) {
     auto my_digest_ns = std::uint64_t{0U};
     auto enc = std::vector<char>{};
     auto my_bitmap_records = std::uint64_t{0U};
-    auto hist_scratch = histograms::scratch{};
-    auto hist_rec = std::string{};
-    auto my_hist_ns = std::uint64_t{0U};
     for (auto oi = next++; oi < origin_list.size(); oi = next++) {
       auto const o = origin_list[oi];
       auto const ti = clock_t_::now();
@@ -3148,12 +3155,7 @@ int cmd_route(args const& a) {
         r5r->origin(o, tt_buf.data(), kUnreachableT);
       }
       if (emit_histograms) {
-        auto const th = clock_t_::now();
-        hist->origin(o, tt_buf.data(), kUnreachableT, hist_scratch, hist_rec);
-        my_hist_ns += static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                clock_t_::now() - th)
-                .count());
+        hist->origin(o, tt_buf.data(), kUnreachableT);
       }
       if (!discard && write_stream) {
         auto const bitmap =
@@ -3192,7 +3194,6 @@ int cmd_route(args const& a) {
     init_ns += my_init_ns;
     digest_ns += my_digest_ns;
     bitmap_records += my_bitmap_records;
-    hist_ns += my_hist_ns;
     auto const lock = std::lock_guard{stats_mutex};
     stats.merge(st);
     digest.merge(dg);
@@ -3271,7 +3272,7 @@ int cmd_route(args const& a) {
       egress_stats ? ",\"egress_stats\":" + stats.json() : std::string{},
       emit_histograms
           ? fmt::format(",\"histograms\":{{\"bytes\":{},\"thread_ms\":{:.3f}}}",
-                        hist->bytes_, hist_ns.load() / 1e6)
+                        hist->bytes_, hist->ns_.load() / 1e6)
           : std::string{});
   if (!timing_path.empty()) {
     auto tj = std::ofstream{timing_path};
