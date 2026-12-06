@@ -2,12 +2,6 @@ cmake_minimum_required(VERSION 3.22)
 cmake_policy(SET CMP0077 NEW)
 cmake_policy(SET CMP0091 NEW)
 
-# Force dynamic MSVC CRT (/MD) uniformly across all 32 subprojects (prevents
-# nigiri/osr from defaulting to /MT when NIGIRI_MIMALLOC/OSR_MIMALLOC=OFF).
-if (MSVC)
-  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" CACHE STRING "Uniform /MD CRT" FORCE)
-endif()
-
 project(motis_routing_lib LANGUAGES C CXX ASM)
 
 set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
@@ -28,6 +22,7 @@ set(NIGIRI_MIMALLOC OFF CACHE BOOL "Disable nigiri mimalloc" FORCE)
 set(CISTA_USE_MIMALLOC OFF CACHE BOOL "Disable cista mimalloc" FORCE)
 
 if (MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" CACHE STRING "Uniform /MD CRT" FORCE)
   set(protobuf_MSVC_STATIC_RUNTIME OFF CACHE BOOL "Match /MD CRT" FORCE)
   add_definitions(-D_CRT_SECURE_NO_WARNINGS=1 -DNOMINMAX)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} /wd4996")

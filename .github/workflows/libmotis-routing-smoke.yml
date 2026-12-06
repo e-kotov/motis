@@ -63,6 +63,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER=cl.exe `
             -DCMAKE_CXX_COMPILER=cl.exe `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL `
             -DMOTIS_MIMALLOC=OFF `
             -DEMBED_RESOURCE_FILES=OFF `
             -DNO_BUILDCACHE=ON
