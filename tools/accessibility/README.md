@@ -303,11 +303,14 @@ JSON has no `histograms` field.
   −0.65 % (120 departures) and at most +0.47 % (1 departure), within pre-stated
   margins of 1 % and 3 %. With the option on, the same build took about 16 % (120
   departures) and 10 % (1 departure) longer than with it off.
-- **Distinct outputs.** `route` rejects (exit 2, before opening any output) two
-  outputs that are the same file: `--out`, `--r5r-out` (`ttm.bin`,
-  `accessibility.csv`), `--histograms` and `--timing-json`, compared as absolute
-  paths with symlinks resolved and, for existing files, by file identity (hard
-  links).
+- **Outputs never overwrite each other or an input.** `route` rejects (exit 2,
+  before opening any output) an output that is the same file as another output or
+  as an input. Outputs: `--out`, `--r5r-out` (`ttm.bin`, `accessibility.csv`),
+  `--histograms` and `--timing-json`. Inputs: `--access`, `--egress`, `--direct`,
+  `--opportunities`, and every file below `--data` (symlinks followed); an output
+  anywhere below `--data`, or below a directory symlinked from it, is rejected
+  too. Paths are compared after following every symlink, also dangling ones and
+  chains (at most 40 links), and existing files also by identity (hard links).
 - **Options.** Works with or without `--r5r-out` and `--out`, and also with
   `--discard`. Incompatible with `--cutoff-masks`, which has no departure ×
   destination table. Counts are `u16`, so at most 65,535 departures. The timing JSON

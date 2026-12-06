@@ -2592,24 +2592,120 @@ bool encode_bitmap(std::vector<T> const& tt,
   return true;
 }
 
-// Rejects two outputs of one command that are the same file: the same
-// absolute, lexically normalised path after resolving the symlinks of its
-// existing part, or, for existing files, the same file (hard links). Called
-// before any output is opened, so a rejected command writes nothing.
-void check_distinct_outputs(
-    std::vector<std::pair<std::string, fs::path>> const& outputs) {
-  auto resolved = std::vector<fs::path>{};
-  for (auto const& [name, p] : outputs) {
-    resolved.push_back(fs::weakly_canonical(fs::absolute(p)));
+// The path a file operation on p reaches: absolute, with every symlink
+// followed, also where the link or its target does not exist yet (a dangling
+// link is resolved to the path its target would have), and "." / ".."
+// applied after resolving what precedes them. At most 40 links.
+fs::path resolve_path(fs::path const& p) {
+  auto const abs = fs::absolute(p);
+  auto rest = std::vector<fs::path>{};  // components still to resolve, reversed
+  for (auto const& c : abs.relative_path()) {
+    rest.push_back(c);
   }
-  for (auto i = 0U; i != outputs.size(); ++i) {
-    for (auto j = i + 1U; j != outputs.size(); ++j) {
-      auto ec = std::error_code{};
-      if (resolved[i] == resolved[j] ||
-          fs::equivalent(outputs[i].second, outputs[j].second, ec)) {
+  std::reverse(begin(rest), end(rest));
+  auto out = abs.root_path();
+  auto links = 0;
+  while (!rest.empty()) {
+    auto const c = rest.back();
+    rest.pop_back();
+    if (c.empty() || c == ".") {
+      continue;
+    }
+    if (c == "..") {
+      out = out.parent_path();
+      continue;
+    }
+    auto const next = out / c;
+    auto ec = std::error_code{};
+    if (!fs::is_symlink(fs::symlink_status(next, ec)) || ec) {
+      out = next;
+      continue;
+    }
+    if (++links > 40) {
+      throw std::runtime_error(
+          fmt::format("{}: too many levels of symbolic links", p.string()));
+    }
+    auto const target = fs::read_symlink(next);
+    auto const rel = target.relative_path();
+    auto const parts = std::vector<fs::path>(rel.begin(), rel.end());
+    rest.insert(end(rest), parts.rbegin(), parts.rend());
+    if (target.is_absolute()) {
+      out = target.root_path();
+    }
+  }
+  return out;
+}
+
+bool is_within(fs::path const& p, fs::path const& dir) {
+  auto const [d, q] = std::mismatch(dir.begin(), dir.end(), p.begin(), p.end());
+  return d == dir.end();
+}
+
+// Rejects, before any output is opened (so a rejected command writes
+// nothing), an output that is the same file as another output or as an input:
+// the same resolve_path(), or, for existing files, the same file (hard
+// links). Input directories (--data) count with every file below them,
+// symlinks followed, and an output anywhere below such a directory or below
+// a symlinked directory in it is rejected too.
+void check_route_files(
+    std::vector<std::pair<std::string, fs::path>> const& outputs,
+    std::vector<std::pair<std::string, fs::path>> inputs,
+    std::vector<std::pair<std::string, fs::path>> const& input_dirs) {
+  constexpr auto kMaxEntries = 100'000;
+  auto roots = std::vector<std::pair<std::string, fs::path>>{};
+  for (auto const& [name, dir] : input_dirs) {
+    roots.emplace_back(name, resolve_path(dir));
+    auto n = 0;
+    for (auto it = fs::recursive_directory_iterator{
+             dir, fs::directory_options::follow_directory_symlink};
+         it != fs::recursive_directory_iterator{}; ++it) {
+      if (++n > kMaxEntries) {
         throw std::runtime_error(
-            fmt::format("{} and {} are the same file ({})", outputs[i].first,
-                        outputs[j].first, resolved[i].string()));
+            fmt::format("{}: more than {} entries", name, kMaxEntries));
+      }
+      auto const rel = it->path().lexically_relative(dir).string();
+      if (it->is_symlink() && it->is_directory()) {
+        roots.emplace_back(fmt::format("{} {}", name, rel),
+                           resolve_path(it->path()));
+      }
+      inputs.emplace_back(fmt::format("{} {}", name, rel), it->path());
+    }
+  }
+  auto const res = [](auto const& v) {
+    auto r = std::vector<fs::path>{};
+    for (auto const& [name, p] : v) {
+      r.push_back(resolve_path(p));
+    }
+    return r;
+  };
+  auto const out_res = res(outputs);
+  auto const in_res = res(inputs);
+  auto const same = [](fs::path const& ra, fs::path const& a,
+                       fs::path const& rb, fs::path const& b) {
+    auto ec = std::error_code{};
+    return ra == rb || fs::equivalent(a, b, ec);
+  };
+  for (auto i = 0U; i != outputs.size(); ++i) {
+    auto const& [name, p] = outputs[i];
+    for (auto j = i + 1U; j != outputs.size(); ++j) {
+      if (same(out_res[i], p, out_res[j], outputs[j].second)) {
+        throw std::runtime_error(fmt::format("{} and {} are the same file ({})",
+                                             name, outputs[j].first,
+                                             out_res[i].string()));
+      }
+    }
+    for (auto j = 0U; j != inputs.size(); ++j) {
+      if (same(out_res[i], p, in_res[j], inputs[j].second)) {
+        throw std::runtime_error(fmt::format(
+            "output {} and input {} are the same file ({})", name,
+            inputs[j].first, out_res[i].string()));
+      }
+    }
+    for (auto const& [root_name, root] : roots) {
+      if (is_within(out_res[i], root)) {
+        throw std::runtime_error(
+            fmt::format("output {} is inside the input directory {} ({})",
+                        name, root_name, out_res[i].string()));
       }
     }
   }
@@ -2833,7 +2929,7 @@ int cmd_route(args const& a) {
         cutoff_masks::kMaxDepartures));
   }
   {
-    // every file this command writes, before any of them is opened
+    // every file this command writes, before any of them is opened,
     auto outputs = std::vector<std::pair<std::string, fs::path>>{};
     if (!out_path.empty()) {
       outputs.emplace_back("--out", out_path);
@@ -2852,7 +2948,16 @@ int cmd_route(args const& a) {
     if (!timing_path.empty()) {
       outputs.emplace_back("--timing-json", timing_path);
     }
-    check_distinct_outputs(outputs);
+    // and every file it reads (looked up without marking options as used)
+    auto inputs = std::vector<std::pair<std::string, fs::path>>{};
+    for (auto const* const k :
+         {"access", "egress", "direct", "opportunities"}) {
+      if (auto const it = a.kv_.find(k); it != end(a.kv_)) {
+        inputs.emplace_back(fmt::format("--{}", k), it->second);
+      }
+    }
+    check_route_files(outputs, std::move(inputs),
+                      {{"--data", fs::path{a.str("data")}}});
   }
 
   auto const t_conn = clock_t_::now();
