@@ -356,27 +356,33 @@ if its duration is at most the walk limit: `60 × maxTravelTime` seconds, or
 - One search per origin covers every destination of the set: no straight-line
   pruning and no `onetomany_max_many` limit. The destinations are matched once per
   request.
-- The walk is the route OSR selects by generalized cost, not the fastest walk, and the
-  limit applies to that route's duration (as for the stock one-to-many WALK). Example:
-  a 40 s route through one private gate (cost about 640) loses to an 80 s ungated
-  detour (cost about 80), so the cell is unreachable at a 1-minute limit although a
-  40 s walk exists.
+- The search picks OSR's lowest-cost route to each destination, and the walk limit is
+  applied to that route's duration (as for the stock one-to-many WALK). A faster but
+  costlier route can lose to a slower, cheaper one: a 40 s walk through a private gate
+  (cost about 640) loses to an 80 s ungated detour (cost about 80), so the cell is
+  unreachable at a 1-minute limit even though a walk within the limit exists.
+  Separately, routes costing more than 82,218 (the cost ceiling below) are never found.
 - Matching: an origin that does not match to the street network within the matching
   distance (OSR retries at up to 16 times that distance) reaches nothing, so its whole
   row is unreachable, including a destination at the same position. A destination
-  that does not match is unreachable. OSR gives any pair closer than 8 m a fixed 60 s
-  without routing; walk-only keeps that 60 s (1 minute) for a matched destination,
-  but never reports it for an unmatched one (the stock one-to-many endpoint does).
+  that does not match is unreachable (the stock one-to-many endpoint can still report
+  it through the 8 m shortcut below).
+- Points closer than 8 m: when origin and destination are both matched and less than
+  8 m apart, OSR returns a fixed 60 s (1 minute) without routing, even if the two
+  points lie on disconnected ways, and also for the origin's own cell. R5 (r5r)
+  computes such short walks from the snap and along-edge distances (an on-edge
+  self-cell or a 3 m walk is 0 minutes there), so self-cells and very close pairs
+  differ (1 minute here, 0 minutes in r5r) and count differently at a 1-minute step
+  cutoff.
 - OSR ends a search at a generalized-cost ceiling derived from its duration budget
   (`ceil(1.25 × budget) + 300` for walking, plus up to 300 per endpoint for matching
   penalties). Costs without duration (a private gate adds 600, a gate 30, and short
   edges round to 0 s) let a walk exceed that ceiling while its duration is within the
   budget; the stock one-to-many endpoint misses such walks. The walk-only search
   therefore always runs with the largest budget OSR accepts (65,534 s, cost ceiling
-  82,218) and keeps the walks within the walk limit afterwards. A walk is missed only
-  if its generalized cost exceeds that ceiling (for a 1-minute walk: more than 130
-  private gates). The search then covers everything below that cost from each origin
-  (about 98 km of plain streets at 1.2 m/s), whatever the walk limit.
+  82,218) and keeps the walks within the walk limit afterwards; routes costing more
+  than 82,218 are never found. The search covers everything below that cost from each
+  origin (about 98 km of plain streets at 1.2 m/s), whatever the walk limit.
 - The walk limit must not exceed `street_routing_max_direct_seconds` or 65,534 s
   (OSR's 16-bit durations); otherwise 422. `maxDirectTime` 0 is refused (400). The
   destination set's `pedestrianSpeed` must be at least 0.3 m/s (422): OSR's walking
