@@ -293,6 +293,16 @@ JSON has no `histograms` field.
   a 120-minute cap it drops bin 120, which R5 cannot hold because its travel-time
   limit is strict. Caps above 120 have no R5 equivalent. Walks are whole minutes
   rounded up here, so a 61-second walk is in bin 2, where R5 would put it in bin 1.
+- **Speed with the option off.** The histogram call is compiled out of the routing
+  worker when the option is off, but the generated code of that worker still differs
+  from the code before histograms were added (inlining and layout change with the
+  surrounding source), so its speed is a measured property, not a guarantee. On the
+  EE 1,000-origin sample (16,630 destinations, 120 and 1 departures, 8 threads, 20
+  repetitions in shuffled order), the one-sided 95 % bootstrap upper bound of the
+  option-off slowdown relative to the earlier code, net of the A/A difference, was
+  −0.65 % (120 departures) and at most +0.47 % (1 departure), within pre-stated
+  margins of 1 % and 3 %. With the option on, the same build took about 16 % (120
+  departures) and 10 % (1 departure) longer than with it off.
 - **Distinct outputs.** `route` rejects (exit 2, before opening any output) two
   outputs that are the same file: `--out`, `--r5r-out` (`ttm.bin`,
   `accessibility.csv`), `--histograms` and `--timing-json`, compared as absolute
