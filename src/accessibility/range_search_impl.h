@@ -1,8 +1,11 @@
 #pragma once
 
-// Private to src/accessibility: the Range-RAPTOR window steps for one raptor
-// type, instantiated by search.cc (stock search) and search_board_slack.cc
-// (experimental boarding slack).
+// Private to src/accessibility: the Range-RAPTOR window steps of search.cc
+// (make_range_raptor, range_step) for any raptor type, instantiated only by
+// search_board_slack.cc for the experimental boarding slack. The bodies are
+// search.cc's, line for line; search.cc keeps its own copy so that the stock
+// search is compiled exactly as before (instantiating this template there
+// changed the generated code of the stock range step). Change both together.
 
 #include <algorithm>
 #include <array>
