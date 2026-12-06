@@ -6755,6 +6755,14 @@ components:
             walks below that ceiling. The walk limit must not exceed
             `street_routing_max_direct_seconds` or 65534 s (422); `maxDirectTime` 0 is refused
             (400); the destination set's `pedestrianSpeed` must be at least 0.3 m/s (422).
+            The walk is the route OSR selects by generalized cost, not the fastest one, and the
+            limit applies to its duration (as for the stock one-to-many WALK): a 40 s route through
+            a private gate (cost ~640) loses to an 80 s ungated detour, so the cell is null at a
+            1-min limit. An origin that does not match to the street network reaches nothing (its
+            row is null, including a destination at the same position); an unmatched destination
+            is null; a matched destination closer than 8 m gets OSR's fixed 60 s (1 min).
+            The request deadline is checked between origins (a started search is not interrupted);
+            performance near the 200000-destination limit is unmeasured.
             Cells are minutes rounded up from whole seconds (a 58 s walk is 1 min); percentiles
             and accessibility use these minutes, so a 58 s walk does not count at a 1-min step
             cutoff (R5 decays on seconds). Every departure carries the same walk.

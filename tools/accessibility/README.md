@@ -356,6 +356,17 @@ if its duration is at most the walk limit: `60 × maxTravelTime` seconds, or
 - One search per origin covers every destination of the set: no straight-line
   pruning and no `onetomany_max_many` limit. The destinations are matched once per
   request.
+- The walk is the route OSR selects by generalized cost, not the fastest walk, and the
+  limit applies to that route's duration (as for the stock one-to-many WALK). Example:
+  a 40 s route through one private gate (cost about 640) loses to an 80 s ungated
+  detour (cost about 80), so the cell is unreachable at a 1-minute limit although a
+  40 s walk exists.
+- Matching: an origin that does not match to the street network within the matching
+  distance (OSR retries at up to 16 times that distance) reaches nothing, so its whole
+  row is unreachable, including a destination at the same position. A destination
+  that does not match is unreachable. OSR gives any pair closer than 8 m a fixed 60 s
+  without routing; walk-only keeps that 60 s (1 minute) for a matched destination,
+  but never reports it for an unmatched one (the stock one-to-many endpoint does).
 - OSR ends a search at a generalized-cost ceiling derived from its duration budget
   (`ceil(1.25 × budget) + 300` for walking, plus up to 300 per endpoint for matching
   penalties). Costs without duration (a private gate adds 600, a gate 30, and short
@@ -371,6 +382,11 @@ if its duration is at most the walk limit: `60 × maxTravelTime` seconds, or
   destination set's `pedestrianSpeed` must be at least 0.3 m/s (422): OSR's walking
   cost on big streets divides by (speed − 0.2 m/s) and is not defined at or below
   0.2 m/s.
+- The request deadline (`accessibility.max_request_seconds`) is checked before each
+  origin and every 1,024 destinations while matching; a search that has started for
+  one origin is not interrupted. Requests near the 200,000-destination limit have not
+  been measured (16,630 destinations: about 0.3 s matching per request and 0.1 s per
+  origin on the Estonian network).
 - Cells are minutes rounded up from OSR's whole seconds: a 58 s walk is 1 minute.
   Percentiles and accessibility use these minutes, so with the step decay a 58 s walk
   does not count at a 1-minute cutoff (R5 decays on seconds and would count it; R5's

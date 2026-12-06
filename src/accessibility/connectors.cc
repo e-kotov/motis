@@ -265,11 +265,19 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_walks(
   auto const& res = state->results();
   for (auto k = std::size_t{0U}; k != res.size(); ++k) {
     auto const& p = res[k];
-    if (p.has_value() && p->duration_.count() <= limit.count()) {
-      out.emplace_back(static_cast<std::uint32_t>(k),
-                       static_cast<std::uint16_t>(std::ceil(
-                           static_cast<double>(p->duration_.count()) / 60.0)));
+    if (!p.has_value() || p->duration_.count() > limit.count()) {
+      continue;
     }
+    // OSR returns a fixed 60 s for any target closer than 8 m once the origin
+    // matched, without checking that the target matched to the street
+    // network. A destination that did not match is never reached.
+    if (t.match_[osr::match_idx_t{static_cast<osr::match_idx_t::value_t>(k)}]
+            .empty()) {
+      continue;
+    }
+    out.emplace_back(static_cast<std::uint32_t>(k),
+                     static_cast<std::uint16_t>(std::ceil(
+                         static_cast<double>(p->duration_.count()) / 60.0)));
   }
   return out;
 }

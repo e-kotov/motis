@@ -137,8 +137,10 @@ constexpr auto kMinWalkSpeed = 0.3;
 
 // Walks from `origin` to every target: one OSR one-to-many search (FOOT) run
 // with `budget` (kMaxWalkBudget in the endpoint), kept where the duration is
-// at most `limit`. Returns (destination, minutes rounded up) in destination
-// order. No straight-line pruning and no per-call target limit.
+// at most `limit` and the target matched to the street network. Returns
+// (destination, minutes rounded up) in destination order. No straight-line
+// pruning and no per-call target limit. An origin that does not match reaches
+// nothing; a matched target closer than 8 m gets OSR's fixed 60 s.
 std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_walks(
     ep::routing const&,
     geo::latlng const& origin,
