@@ -119,12 +119,12 @@ jobs:
           $env:CXX = ""
           $env:PKG_CPPFLAGS = "-I" + (Resolve-Path "libmotis_routing/include").Path.Replace('\', '/')
           Push-Location libmotis_routing/tests
-          R CMD SHLIB -o motis_r_shim.dll motis_r_shim.c
+          R.exe CMD SHLIB -o motis_r_shim.dll motis_r_shim.c
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $shim = Get-Item motis_r_shim.dll
           Write-Host ("WIN_R_SHIM_BYTES={0}" -f $shim.Length)
           Pop-Location
-          Rscript libmotis_routing/tests/smoke_r.R `
+          Rscript.exe libmotis_routing/tests/smoke_r.R `
             libmotis_routing/tests/motis_r_shim.dll `
             build-libmotis/libmotis_routing.dll `
             libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf `
