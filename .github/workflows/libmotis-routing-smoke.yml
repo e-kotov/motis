@@ -1,0 +1,304 @@
+name: libmotis-routing-smoke
+
+on:
+  push:
+    branches:
+      - draft/libmotis-routing-ci-smoke
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: libmotis-routing-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+  GIT_CONFIG_VALUE_0: "git@github.com:"
+
+jobs:
+  windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Ninja
+        run: choco install ninja -y --no-progress
+
+      - name: Cache libmotis_routing deps
+        uses: actions/cache@v4
+        with:
+          path: libmotis_routing/deps
+          key: libmotis-deps-v1-win-${{ hashFiles('libmotis_routing/.pkg') }}
+          restore-keys: libmotis-deps-v1-win-
+
+      - name: Setup MSVC 14.44 (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.44"
+
+      - name: Verify MSVC toolset version
+        shell: pwsh
+        run: |
+          cl.exe 2>&1 | Select-Object -First 3
+          cmake --version
+          ninja --version
+
+      - name: Configure & Build libmotis_routing.dll (MSVC 14.44)
+        shell: pwsh
+        env:
+          CC: cl.exe
+          CXX: cl.exe
+        run: |
+          $t0 = Get-Date
+          cmake -G Ninja -S libmotis_routing -B build-libmotis `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER=cl.exe `
+            -DCMAKE_CXX_COMPILER=cl.exe `
+            -DMOTIS_MIMALLOC=OFF `
+            -DEMBED_RESOURCE_FILES=OFF `
+            -DNO_BUILDCACHE=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $t1 = Get-Date
+          cmake --build build-libmotis --target motis_routing motis_routing_c_smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $t2 = Get-Date
+          Write-Host ("TIMING_WIN_CONFIGURE_SEC={0:N2}" -f ($t1 - $t0).TotalSeconds)
+          Write-Host ("TIMING_WIN_BUILD_SEC={0:N2}" -f ($t2 - $t1).TotalSeconds)
+          Write-Host ("TIMING_WIN_TOTAL_SEC={0:N2}" -f ($t2 - $t0).TotalSeconds)
+
+      - name: Audit libmotis_routing.dll (size, dependents, exports)
+        shell: pwsh
+        run: |
+          $dll = Get-Item build-libmotis\libmotis_routing.dll
+          Write-Host ("WIN_DLL_BYTES={0}" -f $dll.Length)
+          Write-Host ("WIN_DLL_MB={0:N2}" -f ($dll.Length / 1MB))
+          Write-Host "=== dumpbin /DEPENDENTS ==="
+          dumpbin /DEPENDENTS build-libmotis\libmotis_routing.dll
+          Write-Host "=== dumpbin /EXPORTS ==="
+          dumpbin /EXPORTS build-libmotis\libmotis_routing.dll
+
+      - name: Run C11 link smoke test
+        shell: pwsh
+        run: |
+          .\build-libmotis\motis_routing_c_smoke.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Python (ctypes) smoke test + FreeLibrary + mmap unlock
+        shell: pwsh
+        run: |
+          python libmotis_routing/tests/smoke_py.py `
+            build-libmotis/libmotis_routing.dll `
+            libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf `
+            "$env:RUNNER_TEMP\smoke-work"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup R & Rtools (MinGW-w64)
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+
+      - uses: r-lib/actions/setup-rtools@v2
+
+      - name: Compile pure C11 R shim with Rtools MinGW-w64 & run R smoke test
+        shell: pwsh
+        run: |
+          # Clear MSVC environment variables so Rtools MinGW-w64 GCC compiles cleanly
+          $env:INCLUDE = ""
+          $env:LIB = ""
+          $env:LIBPATH = ""
+          $env:CC = ""
+          $env:CXX = ""
+          $env:PKG_CPPFLAGS = "-I" + (Resolve-Path "libmotis_routing/include").Path.Replace('\', '/')
+          Push-Location libmotis_routing/tests
+          R CMD SHLIB -o motis_r_shim.dll motis_r_shim.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $shim = Get-Item motis_r_shim.dll
+          Write-Host ("WIN_R_SHIM_BYTES={0}" -f $shim.Length)
+          Pop-Location
+          Rscript libmotis_routing/tests/smoke_r.R `
+            libmotis_routing/tests/motis_r_shim.dll `
+            build-libmotis/libmotis_routing.dll `
+            libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf `
+            "$env:RUNNER_TEMP\smoke-work"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  macos-arm64:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Cache libmotis_routing deps
+        uses: actions/cache@v4
+        with:
+          path: libmotis_routing/deps
+          key: libmotis-deps-v1-macos-${{ hashFiles('libmotis_routing/.pkg') }}
+          restore-keys: libmotis-deps-v1-macos-
+
+      - name: Configure & Build libmotis_routing.dylib (Apple Clang arm64)
+        run: |
+          clang++ --version
+          uname -m
+          t0=$(python3 -c 'import time; print(time.time())')
+          cmake -G Ninja -S libmotis_routing -B build-libmotis \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_CXX_FLAGS="-stdlib=libc++" \
+            -DBOOST_CONTEXT_ARCHITECTURE=arm64 \
+            -DBOOST_CONTEXT_ABI=aapcs \
+            -DENABLE_ASM=OFF \
+            -DMOTIS_MIMALLOC=OFF \
+            -DEMBED_RESOURCE_FILES=OFF \
+            -DNO_BUILDCACHE=ON
+          t1=$(python3 -c 'import time; print(time.time())')
+          cmake --build build-libmotis --target motis_routing motis_routing_c_smoke
+          t2=$(python3 -c 'import time; print(time.time())')
+          python3 -c "print(f'TIMING_MAC_CONFIGURE_SEC={$t1-$t0:.2f}\nTIMING_MAC_BUILD_SEC={$t2-$t1:.2f}\nTIMING_MAC_TOTAL_SEC={$t2-$t0:.2f}')"
+
+      - name: Audit libmotis_routing.dylib (size, stripped size, otool -L, exports)
+        run: |
+          unstripped=$(stat -f%z build-libmotis/libmotis_routing.dylib)
+          cp build-libmotis/libmotis_routing.dylib build-libmotis/libmotis_routing.stripped.dylib
+          strip -x build-libmotis/libmotis_routing.stripped.dylib
+          stripped=$(stat -f%z build-libmotis/libmotis_routing.stripped.dylib)
+          python3 -c "print(f'MAC_DYLIB_UNSTRIPPED_BYTES={$unstripped} ({$unstripped/1048576:.2f} MB)')"
+          python3 -c "print(f'MAC_DYLIB_STRIPPED_BYTES={$stripped} ({$stripped/1048576:.2f} MB)')"
+          echo "=== otool -L ==="
+          otool -L build-libmotis/libmotis_routing.stripped.dylib
+          echo "=== exported defined symbols (nm -gU) ==="
+          nm -gU build-libmotis/libmotis_routing.stripped.dylib
+          exp_count=$(nm -gU build-libmotis/libmotis_routing.stripped.dylib | wc -l | tr -d ' ')
+          echo "MAC_EXPORTED_SYMBOL_COUNT=$exp_count"
+
+      - name: Run C11 link smoke test
+        run: ./build-libmotis/motis_routing_c_smoke
+
+      - name: Run Python (ctypes) smoke test
+        run: |
+          python3 libmotis_routing/tests/smoke_py.py \
+            build-libmotis/libmotis_routing.stripped.dylib \
+            libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf \
+            "$RUNNER_TEMP/smoke-work"
+
+      - name: Compile pure C11 R shim & run R smoke test
+        run: |
+          export PKG_CPPFLAGS="-I$(pwd)/libmotis_routing/include"
+          (cd libmotis_routing/tests && R CMD SHLIB -o motis_r_shim.so motis_r_shim.c)
+          shim_sz=$(stat -f%z libmotis_routing/tests/motis_r_shim.so)
+          echo "MAC_R_SHIM_BYTES=$shim_sz"
+          echo "=== CRAN forbidden symbol check on motis_r_shim.so ==="
+          if nm -u libmotis_routing/tests/motis_r_shim.so | grep -E ' _(abort|exit|printf|puts|fputs|stderr|stdout|__std|cout|cerr|clog)$'; then
+            echo "FORBIDDEN SYMBOL FOUND!" && exit 1
+          else
+            echo "CRAN_SHIM_SYMBOL_AUDIT=CLEAN"
+          fi
+          Rscript libmotis_routing/tests/smoke_r.R \
+            libmotis_routing/tests/motis_r_shim.so \
+            build-libmotis/libmotis_routing.stripped.dylib \
+            libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf \
+            "$RUNNER_TEMP/smoke-work"
+
+  linux-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: release
+
+      - name: Install Ninja and GCC 14
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build g++-14 gcc-14
+
+      - name: Cache libmotis_routing deps
+        uses: actions/cache@v4
+        with:
+          path: libmotis_routing/deps
+          key: libmotis-deps-v1-linux-${{ hashFiles('libmotis_routing/.pkg') }}
+          restore-keys: libmotis-deps-v1-linux-
+
+      - name: Configure & Build libmotis_routing.so (GCC 14)
+        run: |
+          g++-14 --version
+          t0=$(python3 -c 'import time; print(time.time())')
+          cmake -G Ninja -S libmotis_routing -B build-libmotis \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER=gcc-14 \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DMOTIS_MIMALLOC=OFF \
+            -DEMBED_RESOURCE_FILES=OFF \
+            -DNO_BUILDCACHE=ON
+          t1=$(python3 -c 'import time; print(time.time())')
+          cmake --build build-libmotis --target motis_routing motis_routing_c_smoke
+          t2=$(python3 -c 'import time; print(time.time())')
+          python3 -c "print(f'TIMING_LIN_CONFIGURE_SEC={$t1-$t0:.2f}\nTIMING_LIN_BUILD_SEC={$t2-$t1:.2f}\nTIMING_LIN_TOTAL_SEC={$t2-$t0:.2f}')"
+
+      - name: Audit libmotis_routing.so (size, stripped size, ldd, nm -D)
+        run: |
+          unstripped=$(stat -c%s build-libmotis/libmotis_routing.so)
+          cp build-libmotis/libmotis_routing.so build-libmotis/libmotis_routing.stripped.so
+          strip --strip-unneeded build-libmotis/libmotis_routing.stripped.so
+          stripped=$(stat -c%s build-libmotis/libmotis_routing.stripped.so)
+          python3 -c "print(f'LIN_SO_UNSTRIPPED_BYTES={$unstripped} ({$unstripped/1048576:.2f} MB)')"
+          python3 -c "print(f'LIN_SO_STRIPPED_BYTES={$stripped} ({$stripped/1048576:.2f} MB)')"
+          echo "=== ldd ==="
+          ldd build-libmotis/libmotis_routing.stripped.so
+          echo "=== exported defined symbols (nm -D --defined-only) ==="
+          nm -D --defined-only build-libmotis/libmotis_routing.stripped.so
+          exp_count=$(nm -D --defined-only build-libmotis/libmotis_routing.stripped.so | wc -l)
+          echo "LIN_EXPORTED_SYMBOL_COUNT=$exp_count"
+
+      - name: Run C11 link smoke test
+        run: ./build-libmotis/motis_routing_c_smoke
+
+      - name: Run Python (ctypes) smoke test
+        run: |
+          python3 libmotis_routing/tests/smoke_py.py \
+            build-libmotis/libmotis_routing.stripped.so \
+            libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf \
+            "$RUNNER_TEMP/smoke-work"
+
+      - name: Compile pure C11 R shim & run R smoke test
+        run: |
+          export PKG_CPPFLAGS="-I$(pwd)/libmotis_routing/include"
+          (cd libmotis_routing/tests && R CMD SHLIB -o motis_r_shim.so motis_r_shim.c)
+          shim_sz=$(stat -c%s libmotis_routing/tests/motis_r_shim.so)
+          echo "LIN_R_SHIM_BYTES=$shim_sz"
+          echo "=== CRAN forbidden symbol check on motis_r_shim.so ==="
+          if nm -D -u libmotis_routing/tests/motis_r_shim.so | grep -E ' (abort|exit|printf|puts|fputs|stderr|stdout|_ZSt4cout|_ZSt4cerr|_ZSt4clog)(@|$)'; then
+            echo "FORBIDDEN SYMBOL FOUND!" && exit 1
+          else
+            echo "CRAN_SHIM_SYMBOL_AUDIT=CLEAN"
+          fi
+          Rscript libmotis_routing/tests/smoke_r.R \
+            libmotis_routing/tests/motis_r_shim.so \
+            build-libmotis/libmotis_routing.stripped.so \
+            libmotis_routing/deps/osr/test/darmstadt-willy-luisenplatz-highway-busway.osm.pbf \
+            "$RUNNER_TEMP/smoke-work"

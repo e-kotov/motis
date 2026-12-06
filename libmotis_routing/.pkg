@@ -1,0 +1,36 @@
+[boost]
+  url=git@github.com:motis-project/boost.git
+  branch=boost-1.89.0
+  commit=b050b3988ba25ea7757462d26a38d225bfe20f75
+[cista]
+  url=git@github.com:felixguendling/cista.git
+  branch=master
+  commit=9f68d847d8f36f0b88c37b63b1976c1588db2f1d
+[geo]
+  url=git@github.com:motis-project/geo.git
+  branch=master
+  commit=7c78f91a7ae9a9fdb9ed29ce5ba2e8c19acc8cb1
+[nigiri]
+  url=git@github.com:motis-project/nigiri.git
+  branch=master
+  commit=7575542b44cc6ea4015266b681b85b3be1fc5824
+[opentelemetry-cpp]
+  url=git@github.com:motis-project/opentelemetry-cpp.git
+  branch=main
+  commit=f2240dc890f3bf68fe6fa5a80450e93aab09578e
+[osr]
+  url=git@github.com:motis-project/osr.git
+  branch=master
+  commit=4bc8b62e8cdc816c15010058674d4ec239475919
+[tg]
+  url=git@github.com:triptix-tech/tg.git
+  branch=main
+  commit=20c0f298b8ce58de29a790290f44dca7c4ecc364
+[unordered_dense]
+  url=git@github.com:motis-project/unordered_dense.git
+  branch=main
+  commit=2c7230ae7f9c30849a5b089fb4a5d11896b45dcf
+[utl]
+  url=git@github.com:motis-project/utl.git
+  branch=master
+  commit=d61ed1258dd43f4b81bf8608ef267b626a405f55
