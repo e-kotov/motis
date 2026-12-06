@@ -50,6 +50,10 @@ namespace motis::ep {
 
 namespace {
 
+// Longest walk the street router can return: OSR durations are 16-bit
+// seconds and 65535 is reserved.
+constexpr auto kMaxWalkSeconds = std::int64_t{65534};
+
 // ------------------------------------------------------------ request body
 json::object parse_body(net::route_request const& req) {
   auto ec = boost::system::error_code{};
@@ -708,10 +712,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       static_cast<std::int64_t>(limits.street_routing_max_direct_seconds_));
   auto const egress_rounds = string(body, "egressRounds", "transit");
   // Walking only: no transit search and no access walks; every cell is the
-  // direct street walk (stock one_to_many_direct at the set's walking speed)
-  // if its rounded-up minutes are within maxTravelTime, and within
-  // maxDirectTime when that is given. The value does not depend on the
-  // departure, so every departure row carries the same walk.
+  // street walk at the set's walking speed (compute_walks) if its duration is
+  // within 60 * maxTravelTime seconds, and within maxDirectTime when that is
+  // given. The value does not depend on the departure, so every departure
+  // row carries the same walk.
   auto const walk_only = boolean(body, "walkOnly", false);
   auto walk_s = std::int64_t{0};
   if (walk_only) {
@@ -728,6 +732,12 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
         "(street_routing_max_direct_seconds in config.yml); lower "
         "maxTravelTime or maxDirectTime",
         walk_s, limits.street_routing_max_direct_seconds_);
+    // OSR durations are 16-bit seconds; 65535 is reserved.
+    utl::verify<net::too_many_exception>(
+        walk_s <= kMaxWalkSeconds,
+        "walkOnly: a walk of {} s exceeds the street router's limit of {} s; "
+        "lower maxTravelTime or maxDirectTime",
+        walk_s, kMaxWalkSeconds);
   }
   utl::verify<net::bad_request_exception>(
       egress_rounds == "transit" || egress_rounds == "all",
@@ -821,15 +831,31 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   // A direct walk of at most max_direct seconds cannot cover more than
   // speed * max_direct meters between the matched points; each point lies
   // within the matching distance of its match.
-  // Walking only: OSR rounds the duration of each edge to whole seconds, so a
-  // walk may cover slightly more than speed * duration; the radius keeps a
-  // 20 % margin against that.
-  auto const direct_limit = walk_only ? walk_s : max_direct;
-  auto const radius =
-      walk_only ? static_cast<double>(walk_s) * set->pedestrian_speed_ * 1.2 +
-                      2.0 * set->max_matching_distance_ + 1.0
-                : static_cast<double>(max_direct) * set->pedestrian_speed_ +
+  auto const radius = static_cast<double>(max_direct) * set->pedestrian_speed_ +
                       2.0 * set->max_matching_distance_ + 1.0;
+  // Walking only: one street search per origin over all destinations (no
+  // straight-line pruning), run with a budget whose cost ceiling covers the
+  // requested walk limit; the destinations are matched once per request.
+  auto walk_budget = std::chrono::seconds{0};
+  auto targets = acc::walk_targets{};
+  if (walk_only && walk_s > 0) {
+    walk_budget = acc::walk_search_budget(params, std::chrono::seconds{walk_s});
+    utl::verify<net::too_many_exception>(
+        walk_budget.count() != 0,
+        "walkOnly: a walk of {} s at {} m/s needs a street search beyond the "
+        "street router's limit of {} s; lower maxTravelTime or maxDirectTime",
+        walk_s, set->pedestrian_speed_, kMaxWalkSeconds);
+    try {
+      targets = acc::match_walk_targets(
+          routing_, set->coords_, set->max_matching_distance_, params, deadline);
+    } catch (acc::deadline_exceeded const& e) {
+      throw net::too_many_exception{fmt::format(
+          "the request ran longer than {} s while matching the destinations "
+          "for walkOnly ({} of {} done); send fewer destinations "
+          "(accessibility.max_request_seconds in config.yml)",
+          lim.max_request_seconds_, e.done_, e.total_)};
+    }
+  }
 
   auto const settings = acc::search_settings{
       .dep_start_ = dep_start,
@@ -946,10 +972,20 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
       }
       direct_dest.clear();
       direct_min.clear();
-      if (direct_limit > 0) {
+      if (walk_only) {
+        if (walk_s > 0) {
+          for (auto const& [d, m] : acc::compute_walks(
+                   routing_, origins[o], targets,
+                   std::chrono::seconds{walk_s}, walk_budget,
+                   set->max_matching_distance_, params)) {
+            direct_dest.push_back(d);
+            direct_min.push_back(m);
+          }
+        }
+      } else if (max_direct > 0) {
         for (auto const& [d, m] : acc::compute_direct(
                  routing_, origins[o], set->coords_,
-                 static_cast<double>(direct_limit), radius,
+                 static_cast<double>(max_direct), radius,
                  set->max_matching_distance_, params)) {
           direct_dest.push_back(d);
           direct_min.push_back(m);

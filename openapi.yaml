@@ -6745,13 +6745,21 @@ components:
           type: integer
         walkOnly:
           description: |
-            walking only: no transit and no access walks. Each cell is the direct street walk
-            (foot profile, at the destination set's `pedestrianSpeed` and `maxMatchingDistance`)
-            in minutes rounded up, if at most `maxTravelTime` (and `maxDirectTime` seconds when
-            given); otherwise unreachable. The walk limit must not exceed the server config variable
-            `street_routing_max_direct_seconds` (422). The value does not depend on the departure:
-            every departure carries the same walk. All products work; transfer code 254 (direct walk).
-            `maxTransfers`, `maxPreTransitTime` and `egressRounds` are not used.
+            walking only: no transit and no access walks. Each cell is the street walk from the
+            origin (one OSR search per origin over all destinations, foot profile, at the
+            destination set's `pedestrianSpeed` and `maxMatchingDistance`) if its duration is at
+            most `60 * maxTravelTime` seconds and at most `maxDirectTime` when given; otherwise
+            unreachable. No straight-line pruning and no `onetomany_max_many` limit. The search
+            runs with a larger internal budget so that OSR's cost ceiling does not drop walks
+            within the limit. The walk limit must not exceed `street_routing_max_direct_seconds`
+            or 65534 s (422); `maxDirectTime` 0 is refused (400).
+            Cells are minutes rounded up from whole seconds (a 58 s walk is 1 min); percentiles
+            and accessibility use these minutes, so a 58 s walk does not count at a 1-min step
+            cutoff (R5 decays on seconds). Every departure carries the same walk.
+            Matrix transfer codes, binary and journeys CSV mark reached cells as direct walks
+            (254); journeys JSON has `transfers: null` and one `direct` leg. Journeys need one
+            departure, no `range` and `egressRounds` `transit` (400); a `range` window must not
+            cross the Nigiri day boundary (400). `maxTransfers` and `maxPreTransitTime` are not used.
           type: boolean
           default: false
         journeyTree:

@@ -347,19 +347,39 @@ walks are computed for every destination within `maxDirectTime × pedestrianSpee
 + 2 × maxMatchingDistance` straight-line distance (a bound no walk of that duration
 can exceed), so no direct walk is lost.
 
-`walkOnly: true` skips transit and the access walks: each cell is the direct walk
-(stock `one_to_many_direct`, foot profile, at the set's `pedestrianSpeed` and
-`maxMatchingDistance`) in minutes rounded up, if that is at most `maxTravelTime`
-and, when `maxDirectTime` is given, at most `maxDirectTime` seconds; otherwise the
-cell is unreachable. The walk limit (`60 × maxTravelTime`, or the smaller
-`maxDirectTime`) must not exceed `street_routing_max_direct_seconds` (422). Candidates
-are the destinations within `1.2 × limit × pedestrianSpeed + 2 × maxMatchingDistance`
-straight-line distance (a margin for OSR's per-edge rounding of durations to whole
-seconds). The value does not depend on the departure: every departure row carries
-the same walk, so percentiles equal it. All products and formats work; the transfer
-code of a reached cell is 254 and journeys have one direct leg.
-`maxTransfers`, `maxPreTransitTime`, `egressRounds` and the set's egress walks are
-not used.
+`walkOnly: true` skips transit and the access walks. Each cell is the street walk
+from the origin (OSR one-to-many search, foot profile, at the set's `pedestrianSpeed`
+and `maxMatchingDistance`, destinations matched as by the stock one-to-many endpoint)
+if its duration is at most the walk limit: `60 × maxTravelTime` seconds, or
+`maxDirectTime` when that is given and smaller. Otherwise the cell is unreachable.
+
+- One search per origin covers every destination of the set: no straight-line
+  pruning and no `onetomany_max_many` limit. The destinations are matched once per
+  request.
+- OSR ends a search at a generalized-cost ceiling derived from its duration budget,
+  so a walk that costs more per second than that ceiling allows is missed even when
+  its duration is within the budget (the stock one-to-many endpoint behaves so). The
+  walk-only search therefore runs with a larger internal budget, chosen so that its
+  ceiling covers the limit at the highest cost per second that the foot profile's way
+  costs reach at this speed, plus slack, and keeps the walks within the limit. Node
+  costs (gates, barriers), the rounding of each edge to whole seconds and matching
+  penalties are covered by the slack only.
+- The walk limit must not exceed `street_routing_max_direct_seconds` or 65,534 s
+  (OSR's 16-bit durations), and the internal budget must stay within 65,534 s;
+  otherwise 422. `maxDirectTime` 0 is refused (400).
+- Cells are minutes rounded up from OSR's whole seconds: a 58 s walk is 1 minute.
+  Percentiles and accessibility use these minutes, so with the step decay a 58 s walk
+  does not count at a 1-minute cutoff (R5 decays on seconds and would count it; R5's
+  matrix would show 0 minutes).
+- The value does not depend on the departure: every departure row carries the same
+  walk, so percentiles equal it. All products and formats work. Matrix transfer
+  codes, the binary stream and the journeys CSV mark a reached cell as a direct walk
+  (254, `D+<min>`); journeys JSON gives `"transfers":null` and one leg of type
+  `direct`. The general request rules still apply: journeys need one departure, no
+  `range` and `egressRounds=transit` (400 otherwise), and a `range` window must not
+  cross the Nigiri day boundary (400).
+- `maxTransfers`, `maxPreTransitTime`, `egressRounds` (beyond the journeys rule) and
+  the set's egress walks are not used.
 
 | `product` | `format=json` | `format=binary` / `csv` |
 |---|---|---|

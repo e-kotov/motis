@@ -9,6 +9,8 @@
 
 #include "geo/latlng.h"
 
+#include "osr/location.h"
+#include "osr/lookup.h"
 #include "osr/routing/profile.h"
 
 #include "motis/osr/parameters.h"
@@ -101,6 +103,47 @@ std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
     std::span<geo::latlng const> dests,
     double max_seconds,
     double radius_m,
+    double max_matching_distance,
+    osr_parameters const&);
+
+// ---- walking only (accessibility walkOnly)
+// All destinations of a request, matched once to the street network as the
+// stock one-to-many search matches its targets (FOOT, forward, retrying at
+// twice the distance up to four times). Checks `deadline` every 1024
+// destinations and throws deadline_exceeded once it has passed.
+struct walk_targets {
+  std::vector<osr::location> to_;
+  osr::match_result match_;
+};
+walk_targets match_walk_targets(ep::routing const&,
+                                std::span<geo::latlng const> dests,
+                                double max_matching_distance,
+                                osr_parameters const&,
+                                std::chrono::steady_clock::time_point deadline);
+
+// OSR stops a one-to-many search at a generalized-cost ceiling derived from
+// its duration budget (osr::cost_search_limit), so a walk whose cost per
+// second exceeds that ceiling's ratio is missed although its duration is
+// within the budget. walk_search_budget returns the smallest budget whose
+// ceiling covers `limit` seconds of walking at the highest cost per second
+// that the foot profile's way costs can reach at this speed, with 10 % and
+// 300 cost units of slack; 0 if that budget exceeds OSR's largest duration.
+// The bound covers the way cost factors and the big-street speed term; node
+// costs (gates, barriers), the rounding of each edge to whole seconds and
+// matching penalties beyond OSR's budgeted cap are covered by the slack only.
+std::chrono::seconds walk_search_budget(osr_parameters const&,
+                                        std::chrono::seconds limit);
+
+// Walks from `origin` to every target: one OSR one-to-many search (FOOT) run
+// with `budget`, kept where the duration is at most `limit`. Returns
+// (destination, minutes rounded up) in destination order. No straight-line
+// pruning and no per-call target limit.
+std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_walks(
+    ep::routing const&,
+    geo::latlng const& origin,
+    walk_targets const&,
+    std::chrono::seconds limit,
+    std::chrono::seconds budget,
     double max_matching_distance,
     osr_parameters const&);
 
