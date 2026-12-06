@@ -2,8 +2,11 @@ cmake_minimum_required(VERSION 3.22)
 cmake_policy(SET CMP0077 NEW)
 cmake_policy(SET CMP0091 NEW)
 
-# Use standard dynamic MSVC CRT (/MD) uniformly across abseil-cpp, protobuf,
-# boost, nigiri, and osr (matching upstream MOTIS/nigiri CI and Python MSVC CRT).
+# Force dynamic MSVC CRT (/MD) uniformly across all 32 subprojects (prevents
+# nigiri/osr from defaulting to /MT when NIGIRI_MIMALLOC/OSR_MIMALLOC=OFF).
+if (MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL" CACHE STRING "Uniform /MD CRT" FORCE)
+endif()
 
 project(motis_routing_lib LANGUAGES C CXX ASM)
 
