@@ -114,4 +114,24 @@ void write_histogram_fixture(std::string const& in_path,
   }
 }
 
+int histogram_fixture_command(int const ac, char** const av) {
+  auto in = std::string{};
+  auto out = std::string{};
+  for (auto i = 2; i + 1 < ac; i += 2) {
+    auto const k = std::string{av[i]};
+    if (k == "--in") {
+      in = av[i + 1];
+    } else if (k == "--out") {
+      out = av[i + 1];
+    } else {
+      throw std::runtime_error(fmt::format("unknown option {}", k));
+    }
+  }
+  if (in.empty() || out.empty() || ac != 6) {
+    throw std::runtime_error("usage: histogram-fixture --in F.txt --out H.bin");
+  }
+  write_histogram_fixture(in, out);
+  return 0;
+}
+
 }  // namespace motis_accessibility

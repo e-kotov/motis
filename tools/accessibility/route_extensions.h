@@ -1,17 +1,24 @@
 #pragma once
 
-// Additions to `motis-accessibility route` kept out of main.cc, so that adding
-// them changes as little as possible of the code the compiler generates for
-// the routing worker in main.cc (whose speed depends on its exact code and
-// placement): --histograms (histogram_writer.cc, format in histograms.h) and
-// the output/input overwrite check (route_files.cc).
+// Additions to `motis-accessibility` kept out of main.cc, so that main.cc and
+// the code the compiler generates for its routing worker are as before them
+// (the worker's speed depends on its exact code and placement). main() only
+// dispatches: `route --histograms` (histogram_worker.cc, a copy of cmd_route
+// and its worker plus the histogram call), `histogram-fixture` and the
+// histogram writer (histogram_writer.cc, format in histograms.h), and the
+// overwrite check of `route` (route_files.cc).
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace nigiri {
+struct timetable;
+}  // namespace nigiri
 
 namespace motis_accessibility {
 
@@ -46,8 +53,53 @@ double histogram_thread_ms(histogram_writer const&);
 
 // `histogram-fixture --in F.txt --out H.bin`
 void write_histogram_fixture(std::string const& in, std::string const& out);
+int histogram_fixture_command(int ac, char** av);
 
-// The overwrite check of `route` (route_files.cc).
+// `route` with --histograms (histogram_worker.cc); av as passed to main().
+int route_with_histograms(int ac, char** av);
+
+// `route --histograms`: the whole routing loop after option parsing and the
+// connector tables (histogram_worker.cc). Returns the exit status.
+struct connector_table {
+  std::vector<std::uint32_t> const* begin_;
+  std::vector<std::uint32_t> const* value_;
+  std::vector<std::uint16_t> const* minutes_;
+};
+struct histogram_route {
+  nigiri::timetable const* tt_;
+  connector_table access_, egress_, direct_;
+  std::vector<std::uint32_t> const* origin_list_;
+  std::uint32_t n_dests_, origin_from_, origin_to_;
+  std::int64_t dep_start_;
+  std::uint32_t dep_count_;
+  std::int64_t dep_step_;
+  std::uint16_t max_travel_;
+  std::uint8_t max_transfers_;
+  bool range_, reuse_state_, egress_round0_;
+  std::string egress_rounds_;
+  unsigned n_threads_;
+  bool pin_threads_;
+  std::vector<int> cpus_;
+  std::uint32_t window_base_;  // Nigiri day index of the window
+  std::uint16_t clasz_mask_;
+  std::string r5r_dir_;  // empty: no r5r-style outputs
+  std::vector<int> percentiles_, cutoffs_min_;
+  std::string decay_spec_;
+  std::vector<std::vector<double>> const* opportunities_;
+  std::vector<std::string> const* opportunity_names_;
+  bool write_ttm_;
+  std::filesystem::path histograms_path_;
+  std::string timing_path_;
+  double load_ms_, connectors_ms_;
+};
+int run_with_histograms(histogram_route const&);
+
+// The overwrite check of `route` (route_files.cc). check_route_args takes the
+// parsed options (option name without "--" -> value) and checks --out,
+// --r5r-out (ttm.bin unless --r5r-no-ttm, accessibility.csv), --histograms and
+// --timing-json against each other and against --access, --egress, --direct,
+// --opportunities and everything below --data. Throws if one clashes.
+void check_route_args(std::map<std::string, std::string> const& options);
 using named_paths = std::vector<std::pair<std::string, std::filesystem::path>>;
 std::filesystem::path resolve_path(std::filesystem::path const&);
 void check_route_files(named_paths const& outputs,

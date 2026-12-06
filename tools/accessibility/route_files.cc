@@ -145,4 +145,39 @@ void check_route_files(named_paths const& outputs,
   }
 }
 
+void check_route_args(std::map<std::string, std::string> const& o) {
+  auto const get = [&](char const* k) -> std::string const* {
+    auto const it = o.find(k);
+    return it == end(o) ? nullptr : &it->second;
+  };
+  auto outputs = named_paths{};
+  if (auto const v = get("out")) {
+    outputs.emplace_back("--out", *v);
+  }
+  if (auto const v = get("r5r-out")) {
+    if (get("r5r-no-ttm") == nullptr) {
+      outputs.emplace_back("--r5r-out ttm.bin", fs::path{*v} / "ttm.bin");
+    }
+    outputs.emplace_back("--r5r-out accessibility.csv",
+                         fs::path{*v} / "accessibility.csv");
+  }
+  if (auto const v = get("histograms")) {
+    outputs.emplace_back("--histograms", *v);
+  }
+  if (auto const v = get("timing-json")) {
+    outputs.emplace_back("--timing-json", *v);
+  }
+  auto inputs = named_paths{};
+  for (auto const* const k : {"access", "egress", "direct", "opportunities"}) {
+    if (auto const v = get(k)) {
+      inputs.emplace_back(fmt::format("--{}", k), *v);
+    }
+  }
+  auto dirs = named_paths{};
+  if (auto const v = get("data")) {
+    dirs.emplace_back("--data", *v);
+  }
+  check_route_files(outputs, std::move(inputs), dirs);
+}
+
 }  // namespace motis_accessibility

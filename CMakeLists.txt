@@ -195,17 +195,30 @@ if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "AppleClang")
 endif()
 
 # --- ACCESSIBILITY BATCH (offline many-origin adapter, tools/accessibility) ---
-add_executable(motis-accessibility tools/accessibility/main.cc
-                                   tools/accessibility/histogram_writer.cc
-                                   tools/accessibility/route_files.cc)
+# The additions to motis-accessibility (--histograms, histogram-fixture, the
+# overwrite check) are a library that link_ext_last.sh moves to the end of the
+# link line: main.cc is the executable's only object, and template code it
+# shares with MOTIS and Nigiri keeps the definitions the linker chose before
+# the additions existed (the first definition on the line is taken).
+add_library(motis-accessibility-ext STATIC
+            tools/accessibility/histogram_worker.cc
+            tools/accessibility/histogram_writer.cc
+            tools/accessibility/route_files.cc)
+target_compile_features(motis-accessibility-ext PUBLIC cxx_std_23)
+target_link_libraries(motis-accessibility-ext PUBLIC motislib)
+add_executable(motis-accessibility tools/accessibility/main.cc)
 target_compile_features(motis-accessibility PUBLIC cxx_std_23)
-target_link_libraries(motis-accessibility motislib ianatzdb-res)
-# Pin code placement of this tool's own objects (see tools/accessibility/README.md,
-# "Speed with the option off"); MOTIS and its dependencies keep their flags.
-option(MOTIS_ACCESSIBILITY_ALIGN "64-byte code alignment for motis-accessibility" ON)
+target_link_libraries(motis-accessibility motislib ianatzdb-res
+                      motis-accessibility-ext)
+set_property(TARGET motis-accessibility PROPERTY RULE_LAUNCH_LINK
+  "${CMAKE_CURRENT_SOURCE_DIR}/tools/accessibility/link_ext_last.sh libmotis-accessibility-ext.a --")
+# Optional 64-byte code alignment of this tool's own objects (measurement aid;
+# see tools/accessibility/README.md). MOTIS and its dependencies keep their flags.
+option(MOTIS_ACCESSIBILITY_ALIGN "64-byte code alignment for motis-accessibility" OFF)
 if(MOTIS_ACCESSIBILITY_ALIGN AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-  target_compile_options(motis-accessibility PRIVATE -falign-functions=64
-                                                     -falign-loops=64)
+  foreach(t motis-accessibility motis-accessibility-ext)
+    target_compile_options(${t} PRIVATE -falign-functions=64 -falign-loops=64)
+  endforeach()
 endif()
 
 # --- TEST ---

@@ -1952,34 +1952,6 @@ int cmd_r5r_selftest(args const& a) {
   return failures == 0 && mask_failures == 0 ? 0 : 3;
 }
 
-// ------------------------------------------- travel-time histograms
-// route --histograms (histogram_writer.cc). The routing worker reaches the
-// writer through this pointer and a compile-time hook type instead of a
-// lambda capture, so that the worker instantiation without histograms has the
-// same captures, and code, as before the option existed.
-motis_accessibility::histogram_writer* g_histograms = nullptr;
-
-struct histogram_hook {
-  static constexpr bool value = true;
-  template <typename T>
-  [[gnu::noinline]] static void call(std::uint32_t const o,
-                                     T const* buf,
-                                     T const unreachable) {
-    motis_accessibility::histogram_origin(*g_histograms, o, buf, unreachable);
-  }
-};
-
-// histogram-fixture --in F.txt --out H.bin: encodes hand-written iteration
-// arrays (format in histograms.h) through the same per-origin encoder as
-// `route --histograms`, for tests against independent references.
-int cmd_histogram_fixture(args const& a) {
-  auto const in_path = a.str("in");
-  auto const out_path = a.str("out");
-  a.check_all_used();
-  motis_accessibility::write_histogram_fixture(in_path, out_path);
-  return 0;
-}
-
 // r5r-reduce: the same r5r-style outputs from a raw `route --out` stream (the
 // output-equivalent "raw stream + reducer" path).
 int cmd_r5r_reduce(args const& a) {
@@ -2704,18 +2676,8 @@ int cmd_route(args const& a) {
   // (accessibility.csv).
   auto const r5r_dir = a.str("r5r-out", "");
   auto const emit_r5r = !r5r_dir.empty();
-  // --histograms FILE: per-destination travel-time histograms over the
-  // departure iterations (opt-in; histograms.h).
-  auto const histograms_path = a.str("histograms", "");
-  auto const emit_histograms = !histograms_path.empty();
-  if (out_path.empty() && !emit_r5r && !emit_histograms) {
-    throw std::runtime_error("missing --out (or --r5r-out, --histograms)");
-  }
-  if (emit_histograms &&
-      dep_count > motis_accessibility::kHistogramMaxIterations) {
-    throw std::runtime_error(
-        fmt::format("--histograms counts are u16: at most {} departures",
-                    motis_accessibility::kHistogramMaxIterations));
+  if (out_path.empty() && !emit_r5r) {
+    throw std::runtime_error("missing --out (or --r5r-out)");
   }
   auto percentiles = std::vector<int>{};
   auto cutoffs_min = std::vector<int>{};
@@ -2748,45 +2710,13 @@ int cmd_route(args const& a) {
   if (cutoff_masks_on &&
       (!r5r_no_ttm || cutoffs_min.empty() || decay_spec != "step" ||
        !out_path.empty() || with_transfers || with_via || target_stops ||
-       egress_stats || row_digest || emit_histograms ||
-       dep_count > cutoff_masks::kMaxDepartures)) {
+       egress_stats || row_digest || dep_count > cutoff_masks::kMaxDepartures)) {
     throw std::runtime_error(fmt::format(
         "--cutoff-masks requires --r5r-out with --r5r-no-ttm, --opportunities, "
         "--decay step, destinations as target, no --out / --with-transfers / "
-        "--with-egress-stop / --egress-stats / --row-digest / --histograms, "
-        "and at most {} departures",
+        "--with-egress-stop / --egress-stats / --row-digest, and at most {} "
+        "departures",
         cutoff_masks::kMaxDepartures));
-  }
-  {
-    // every file this command writes, before any of them is opened,
-    auto outputs = motis_accessibility::named_paths{};
-    if (!out_path.empty()) {
-      outputs.emplace_back("--out", out_path);
-    }
-    if (emit_r5r) {
-      if (!r5r_no_ttm) {
-        outputs.emplace_back("--r5r-out ttm.bin",
-                             fs::path{r5r_dir} / "ttm.bin");
-      }
-      outputs.emplace_back("--r5r-out accessibility.csv",
-                           fs::path{r5r_dir} / "accessibility.csv");
-    }
-    if (emit_histograms) {
-      outputs.emplace_back("--histograms", histograms_path);
-    }
-    if (!timing_path.empty()) {
-      outputs.emplace_back("--timing-json", timing_path);
-    }
-    // and every file it reads (looked up without marking options as used)
-    auto inputs = motis_accessibility::named_paths{};
-    for (auto const* const k :
-         {"access", "egress", "direct", "opportunities"}) {
-      if (auto const it = a.kv_.find(k); it != end(a.kv_)) {
-        inputs.emplace_back(fmt::format("--{}", k), it->second);
-      }
-    }
-    motis_accessibility::check_route_files(
-        outputs, std::move(inputs), {{"--data", fs::path{a.str("data")}}});
   }
 
   auto const t_conn = clock_t_::now();
@@ -2876,21 +2806,12 @@ int cmd_route(args const& a) {
                 decay_spec, opportunities.values_, opportunities.names_,
                 !r5r_no_ttm);
   }
-  auto hist = motis_accessibility::histogram_writer_ptr{};
-  if (emit_histograms) {
-    hist = motis_accessibility::open_histograms(histograms_path, n_dests,
-                                                dep_count, max_travel);
-  }
-  g_histograms = hist.get();
 
   // The travel-time buffer uses the narrowest record type (u8 for caps <= 253,
   // else u16): the egress loop is memory-bound and a u16 buffer slowed it by
   // ~70 %. The stats tag selects, at compile time, whether the egress loop
   // counts its work (--egress-stats); without it the loop has no counters.
-  // The histogram hook likewise compiles the --histograms call in
-  // (histogram_hook) or out (std::false_type), without a capture.
-  auto worker_t = [&](auto const type_tag, auto const stats_tag,
-                      auto const hist_hook) {
+  auto worker_t = [&](auto const type_tag, auto const stats_tag) {
     using tt_t = std::decay_t<decltype(type_tag)>;
     constexpr auto kStats = decltype(stats_tag)::value;
     auto rctx = reuse_ctx{};
@@ -3139,9 +3060,6 @@ int cmd_route(args const& a) {
       } else if (emit_r5r) {
         r5r->origin(o, tt_buf.data(), kUnreachableT);
       }
-      if constexpr (decltype(hist_hook)::value) {
-        decltype(hist_hook)::call(o, tt_buf.data(), kUnreachableT);
-      }
       if (!discard && write_stream) {
         auto const bitmap =
             sparse_stream &&
@@ -3185,17 +3103,10 @@ int cmd_route(args const& a) {
   };
   auto worker = [&]() {
     auto const run = [&](auto const type_tag) {
-      auto const with_stats = [&](auto const hist_hook) {
-        if (egress_stats) {
-          worker_t(type_tag, std::true_type{}, hist_hook);
-        } else {
-          worker_t(type_tag, std::false_type{}, hist_hook);
-        }
-      };
-      if (emit_histograms) {
-        with_stats(histogram_hook{});
+      if (egress_stats) {
+        worker_t(type_tag, std::true_type{});
       } else {
-        with_stats(std::false_type{});
+        worker_t(type_tag, std::false_type{});
       }
     };
     if (tt16) {
@@ -3225,9 +3136,6 @@ int cmd_route(args const& a) {
   if (emit_r5r) {
     r5r->close();
   }
-  if (emit_histograms) {
-    motis_accessibility::close_histograms(*hist);
-  }
   auto const route_ms = ms_since(t_route);
   auto const json = fmt::format(
       "{{\"tool\":\"motis-accessibility\",\"format_version\":{},"
@@ -3244,7 +3152,7 @@ int cmd_route(args const& a) {
       "\"r5r_no_ttm\":{},\"cutoff_masks\":{},\"cutoff_mask_origins\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
       "finish_thread_ms\":{:.3f},\"row_init_thread_ms\":{:.3f},"
-      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}{}}}",
+      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}}}",
       h.version_, target_stops ? "stops" : "dests", egress_rounds,
       origin_from, origin_to, n_dests, dep_count, n_threads, discard,
       max_travel, static_cast<int>(max_transfers), n_queries.load(), l.load_ms_,
@@ -3261,12 +3169,7 @@ int cmd_route(args const& a) {
                                digest.sum_, digest.xor_, digest.records_,
                                digest_ns.load() / 1e6)
                  : std::string{},
-      egress_stats ? ",\"egress_stats\":" + stats.json() : std::string{},
-      emit_histograms
-          ? fmt::format(",\"histograms\":{{\"bytes\":{},\"thread_ms\":{:.3f}}}",
-                        motis_accessibility::histogram_bytes(*hist),
-                        motis_accessibility::histogram_thread_ms(*hist))
-          : std::string{});
+      egress_stats ? ",\"egress_stats\":" + stats.json() : std::string{});
   if (!timing_path.empty()) {
     auto tj = std::ofstream{timing_path};
     tj << json << '\n';
@@ -3296,15 +3199,21 @@ int main(int ac, char** av) {
     } else if (cmd == "direct") {
       return cmd_direct(a);
     } else if (cmd == "route") {
+      // no output may overwrite another output or an input (route_files.cc);
+      // --histograms runs its own copy of this command (histogram_worker.cc)
+      motis_accessibility::check_route_args(a.kv_);
+      if (a.kv_.contains("histograms")) {
+        return motis_accessibility::route_with_histograms(ac, av);
+      }
       return cmd_route(a);
+    } else if (cmd == "histogram-fixture") {
+      return motis_accessibility::histogram_fixture_command(ac, av);
     } else if (cmd == "r5r-reduce") {
       return cmd_r5r_reduce(a);
     } else if (cmd == "r5r-selftest") {
       return cmd_r5r_selftest(a);
     } else if (cmd == "stream-decode") {
       return cmd_stream_decode(a);
-    } else if (cmd == "histogram-fixture") {
-      return cmd_histogram_fixture(a);
     }
     fmt::println(stderr, "unknown command {}", cmd);
     return 1;
