@@ -118,16 +118,13 @@ endif()
 if (MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/res/create_resource.cmake")
   file(READ "${CMAKE_CURRENT_SOURCE_DIR}/deps/res/create_resource.cmake" _res_cmake)
   string(REPLACE
-    "  auto const a = FindResource(nullptr, MAKEINTRESOURCEA(id), RT_RCDATA);
-  auto const mem = LoadResource(nullptr, a);
-  auto const size = SizeofResource(nullptr, a);"
-    "  HMODULE hm = nullptr;
-  GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&create_resource), &hm);
-  auto const a = FindResource(hm, MAKEINTRESOURCEA(id), RT_RCDATA);
-  auto const mem = LoadResource(hm, a);
-  auto const size = SizeofResource(hm, a);"
+    "auto const a = FindResource(nullptr, MAKEINTRESOURCEA(id), RT_RCDATA);"
+    "HMODULE hm = nullptr; GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&create_resource), &hm); auto const a = FindResource(hm, MAKEINTRESOURCEA(id), RT_RCDATA);"
     _res_cmake_patched "${_res_cmake}")
+  string(REPLACE "LoadResource(nullptr, a);" "LoadResource(hm, a);" _res_cmake_patched "${_res_cmake_patched}")
+  string(REPLACE "SizeofResource(nullptr, a);" "SizeofResource(hm, a);" _res_cmake_patched "${_res_cmake_patched}")
   if (NOT _res_cmake STREQUAL _res_cmake_patched)
+    message(STATUS "Patched deps/res/create_resource.cmake for Windows DLL HMODULE lookup")
     file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/deps/res/create_resource.cmake" "${_res_cmake_patched}")
   endif()
 endif()
