@@ -111,6 +111,27 @@ if (NOT MOTIS_ROUTING_SKIP_PKG)
   endif()
 endif()
 
+# On Windows DLLs, motis-project/res's FindResource(nullptr, ...) searches the
+# host .exe (python.exe / Rterm.exe) instead of libmotis_routing.dll. Patch it
+# to resolve the DLL's own HMODULE via GetModuleHandleExA (UNCHANGED_REFCOUNT so
+# FreeLibrary unloads cleanly).
+if (MSVC AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/res/create_resource.cmake")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/deps/res/create_resource.cmake" _res_cmake)
+  string(REPLACE
+    "  auto const a = FindResource(nullptr, MAKEINTRESOURCEA(id), RT_RCDATA);
+  auto const mem = LoadResource(nullptr, a);
+  auto const size = SizeofResource(nullptr, a);"
+    "  HMODULE hm = nullptr;
+  GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, reinterpret_cast<LPCSTR>(&create_resource), &hm);
+  auto const a = FindResource(hm, MAKEINTRESOURCEA(id), RT_RCDATA);
+  auto const mem = LoadResource(hm, a);
+  auto const size = SizeofResource(hm, a);"
+    _res_cmake_patched "${_res_cmake}")
+  if (NOT _res_cmake STREQUAL _res_cmake_patched)
+    file(WRITE "${CMAKE_CURRENT_SOURCE_DIR}/deps/res/create_resource.cmake" "${_res_cmake_patched}")
+  endif()
+endif()
+
 # Add ONLY the exact minimal 32-repo transitive closure (never configure
 # web-server/net, openapi-cpp, adr, tiles, ctx, yaml-cpp, lmdb, curl,
 # libressl, mimalloc, reflect-cpp, prometheus-cpp, oneTBB, Nominatim).
