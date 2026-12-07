@@ -173,10 +173,18 @@ target_link_libraries(motislib
 
 # --- EXPERIMENTAL ACCESSIBILITY RULES (src/experimental) ---
 # Off by default (tools/accessibility/README.md, "Experimental rules"). A
-# library of its own that cmake/link_last.sh moves to the end of each
-# executable's link line: motislib's objects come first, so template code they
-# share with these files keeps the definitions it has without the rules (the
-# linker keeps the first definition on the line).
+# library of its own. With GCC or Clang and a GNU-compatible linker on a
+# non-Apple Unix (MOTIS_EXPERIMENTAL_LINK_LAST), cmake/link_last.sh moves it to
+# the end of each executable's link line: motislib's objects come first, so
+# template code they share with these files keeps the definitions it has
+# without the rules (the linker keeps the first definition on the line).
+# Elsewhere (MSVC, Apple) the library is linked normally and
+# motis-accessibility has no experimental command lines.
+if (UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+  set(MOTIS_EXPERIMENTAL_LINK_LAST ON)
+else()
+  set(MOTIS_EXPERIMENTAL_LINK_LAST OFF)
+endif()
 file(GLOB motis-experimental-files src/experimental/*.cc)
 add_library(motis-experimental STATIC ${motis-experimental-files})
 target_compile_features(motis-experimental PUBLIC cxx_std_23)
@@ -202,28 +210,35 @@ target_link_libraries(motis
     address_formatting_res-res
     motis-experimental
 )
-set_property(TARGET motis PROPERTY RULE_LAUNCH_LINK
-  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-experimental.a --")
+if (MOTIS_EXPERIMENTAL_LINK_LAST)
+  set_property(TARGET motis PROPERTY RULE_LAUNCH_LINK
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-experimental.a --")
+endif()
 
 if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "AppleClang")
     target_link_options(motis PRIVATE -Wl,-no_deduplicate)
 endif()
 
 # --- ACCESSIBILITY BATCH (offline many-origin adapter, tools/accessibility) ---
-# The experimental command lines (tools/accessibility/experimental.cc) are a
-# library linked last, as motis-experimental; the program starts in its
-# __wrap_main (--wrap=main), so main.cc is compiled and linked as without them.
-add_library(motis-accessibility-experimental STATIC
-            tools/accessibility/experimental.cc)
-target_compile_features(motis-accessibility-experimental PUBLIC cxx_std_23)
-target_link_libraries(motis-accessibility-experimental PUBLIC motis-experimental)
 add_executable(motis-accessibility tools/accessibility/main.cc)
 target_compile_features(motis-accessibility PUBLIC cxx_std_23)
-target_link_libraries(motis-accessibility motislib ianatzdb-res
-                      motis-accessibility-experimental motis-experimental)
-target_link_options(motis-accessibility PRIVATE "LINKER:--wrap=main")
-set_property(TARGET motis-accessibility PROPERTY RULE_LAUNCH_LINK
-  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-accessibility-experimental.a libmotis-experimental.a --")
+if (MOTIS_EXPERIMENTAL_LINK_LAST)
+  # The experimental command lines (tools/accessibility/experimental.cc) are a
+  # library linked last, as motis-experimental; the program starts in its
+  # __wrap_main (--wrap=main), so main.cc is compiled and linked as without
+  # them.
+  add_library(motis-accessibility-experimental STATIC
+              tools/accessibility/experimental.cc)
+  target_compile_features(motis-accessibility-experimental PUBLIC cxx_std_23)
+  target_link_libraries(motis-accessibility-experimental PUBLIC motis-experimental)
+  target_link_libraries(motis-accessibility motislib ianatzdb-res
+                        motis-accessibility-experimental motis-experimental)
+  target_link_options(motis-accessibility PRIVATE "LINKER:--wrap=main")
+  set_property(TARGET motis-accessibility PROPERTY RULE_LAUNCH_LINK
+    "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-accessibility-experimental.a libmotis-experimental.a --")
+else()
+  target_link_libraries(motis-accessibility motislib ianatzdb-res motis-experimental)
+endif()
 
 # --- TEST ---
 add_library(motis-generated INTERFACE)

@@ -446,7 +446,12 @@ Where the rules act:
   linker took without them. Earlier layouts (the rules inside the stock files, as a
   compile-time or a run-time branch) changed the stock per-origin loops' machine
   code, and the option-off endpoint became 3 to 8 % slower on 120 departures.
-  Change the copies together with their originals.
+  Change the copies together with their originals. The link order and
+  `--wrap=main` are used with GCC or Clang on non-Apple Unix systems; elsewhere
+  (MSVC, Apple) the library is linked normally, the server's rules work, and
+  `motis-accessibility` has no experimental command lines.
+- `"experimentalRules": []` (or `null`) is the same as no rules: the request
+  takes the stock path.
 - The exact walk seconds come from the osr searches that `get_offsets` keeps when
   given a `one_to_many_side`; `get_offsets` itself is unchanged.
 
