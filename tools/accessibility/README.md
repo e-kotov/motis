@@ -434,10 +434,20 @@ Where the rules act:
   arrivals. Shifting them would delay the egress walk after a footpath by 2 minutes
   and change which rounds count for a stop (a vehicle arrival 1 minute after an
   access arrival would wrongly count as an improvement).
-- The search with the slack is compiled only in
-  `src/accessibility/search_board_slack.cc`. The stock search is compiled as
-  without the rule. A second instantiation in the stock search's files would change
-  how that search is inlined.
+- Code layout: with no rule, every command and request runs the stock code, which
+  is the source without the rules. A request with `experimentalRules`, `route
+  --experimental-rules` and `connectors`/`direct --seconds` are handed over once,
+  at the start, to copies with the rules: `src/experimental/` (the search with
+  Nigiri's slack, the seconds walks, the endpoint's `compute`) and
+  `tools/accessibility/experimental.cc` (the command line). They are static
+  libraries that `cmake/link_last.sh` moves to the end of each executable's link
+  line, so template code they share with the stock code keeps the definitions the
+  linker took without them. Earlier layouts (the rules inside the stock files, as a
+  compile-time or a run-time branch) changed the stock per-origin loops' machine
+  code, and the option-off endpoint became 3 to 8 % slower on 120 departures.
+  Change the copies together with their originals.
+- The exact walk seconds come from the osr searches that `get_offsets` keeps when
+  given a `one_to_many_side`; `get_offsets` itself is unchanged.
 
 Restrictions: `boardSlack60` is not available for journeys (400). `route` needs
 `--reuse-state` or `--range`, and does not support `--journeys` or

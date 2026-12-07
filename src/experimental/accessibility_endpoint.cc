@@ -85,12 +85,6 @@ std::optional<double> number(json::object const& o, std::string_view key) {
   return v->to_number<double>();
 }
 
-double number(json::object const& o,
-              std::string_view key,
-              double const def) {
-  return number(o, key).value_or(def);
-}
-
 std::optional<std::int64_t> integer(json::object const& o,
                                     std::string_view key) {
   auto const x = number(o, key);
