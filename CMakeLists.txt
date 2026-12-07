@@ -178,13 +178,18 @@ target_link_libraries(motislib
 # the end of each executable's link line: motislib's objects come first, so
 # template code they share with these files keeps the definitions it has
 # without the rules (the linker keeps the first definition on the line).
-# Elsewhere (MSVC, Apple) the library is linked normally and
-# motis-accessibility has no experimental command lines.
-if (UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
+# Elsewhere (MSVC, Apple, other linkers, CMake < 3.29 which does not report
+# the linker) the library is linked normally and motis-accessibility has no
+# experimental command lines. The launcher expands response files.
+if (UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$" AND
+    CMAKE_CXX_COMPILER_LINKER_ID MATCHES "^(GNU|GNUgold|LLD|MOLD)$")
   set(MOTIS_EXPERIMENTAL_LINK_LAST ON)
 else()
   set(MOTIS_EXPERIMENTAL_LINK_LAST OFF)
 endif()
+message(STATUS "motis-experimental linked last: ${MOTIS_EXPERIMENTAL_LINK_LAST} "
+               "(compiler ${CMAKE_CXX_COMPILER_ID}, linker "
+               "${CMAKE_CXX_COMPILER_LINKER_ID})")
 file(GLOB motis-experimental-files src/experimental/*.cc)
 add_library(motis-experimental STATIC ${motis-experimental-files})
 target_compile_features(motis-experimental PUBLIC cxx_std_23)
