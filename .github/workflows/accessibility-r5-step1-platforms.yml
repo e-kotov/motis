@@ -1,0 +1,80 @@
+# Verification only (branch ci/accessibility-r5-step1-platforms): builds the
+# accessibility-r5-step1 code with MSVC (Windows) and AppleClang (macOS), where
+# the experimental library is linked normally (no link launcher, no --wrap),
+# prints how motis links, and runs motis-test. Not for upstream.
+name: accessibility-r5-step1-platforms
+
+on:
+  push:
+    branches:
+      - ci/accessibility-r5-step1-platforms
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: accessibility-r5-step1-platforms-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: "url.https://github.com/.insteadOf"
+  GIT_CONFIG_VALUE_0: "git@github.com:"
+
+jobs:
+  windows-msvc:
+    runs-on: windows-latest
+    timeout-minutes: 340
+    env:
+      CXX: cl.exe
+      CC: cl.exe
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Configure (MSVC, Release)
+        run: |
+          cmake -GNinja -S . -B build -DCMAKE_BUILD_TYPE=Release -DMOTIS_MIMALLOC=ON -DNO_BUILDCACHE=ON
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Select-String -Path build\CMakeCache.txt -Pattern 'CMAKE_CXX_COMPILER_ID|MOTIS_EXPERIMENTAL_LINK_LAST|CMAKE_LINKER:'
+          Get-Content deps\nigiri\.git\HEAD -ErrorAction SilentlyContinue
+          git -C deps/nigiri rev-parse HEAD
+          git -C deps/nigiri remote -v
+      - name: Link commands (no link_last.sh, no --wrap)
+        run: |
+          ninja -C build -t commands motis | Select-Object -Last 1
+          $l = ninja -C build -t commands motis | Select-Object -Last 1
+          if ($l -match 'link_last|--wrap') { Write-Error "launcher or --wrap on the MSVC link line"; exit 1 }
+      - name: Build motis and motis-test
+        run: |
+          cmake --build build --target motis motis-test
+          exit $LastExitCode
+      - name: Run tests
+        run: |
+          Copy-Item ${env:VCToolsRedistDir}x64\Microsoft.VC143.CRT\*.dll .\build\
+          .\build\motis-test.exe
+
+  macos-appleclang:
+    runs-on: macos-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest
+      - name: Install ninja
+        run: brew install ninja
+      - name: Configure (preset macos-arm64)
+        run: |
+          cmake -G Ninja -S . -B build --preset=macos-arm64 -DNO_BUILDCACHE=ON
+          grep -E 'CMAKE_CXX_COMPILER_ID|MOTIS_EXPERIMENTAL_LINK_LAST' build/CMakeCache.txt || true
+          git -C deps/nigiri rev-parse HEAD
+          git -C deps/nigiri remote -v
+      - name: Link commands (no link_last.sh, no --wrap)
+        run: |
+          l=$(ninja -C build -t commands motis | tail -1); echo "$l"
+          if echo "$l" | grep -qE 'link_last|--wrap'; then echo "launcher or --wrap on the Apple link line"; exit 1; fi
+      - name: Build motis and motis-test
+        run: cmake --build build --target motis motis-test
+      - name: Run tests
+        run: ./build/motis-test
