@@ -80,8 +80,6 @@
 #include "motis/rental_options.h"
 #include "motis/timetable/modes_to_clasz_mask.h"
 
-#include "experimental.h"
-
 namespace fs = std::filesystem;
 namespace n = nigiri;
 namespace macc = motis::accessibility;
@@ -2599,9 +2597,6 @@ int main(int ac, char** av) {
                  "usage: motis-accessibility <stops|connectors|direct|route> "
                  "--data DIR [options]\n(see tools/accessibility/README.md)");
     return 1;
-  }
-  if (motis_accessibility_is_experimental(ac, av)) {
-    return motis_accessibility_experimental(ac, av);
   }
   try {
     auto const cmd = std::string_view{av[1]};

@@ -211,8 +211,8 @@ endif()
 
 # --- ACCESSIBILITY BATCH (offline many-origin adapter, tools/accessibility) ---
 # The experimental command lines (tools/accessibility/experimental.cc) are a
-# library linked last, as motis-experimental, so main.cc compiles and links as
-# without them.
+# library linked last, as motis-experimental; the program starts in its
+# __wrap_main (--wrap=main), so main.cc is compiled and linked as without them.
 add_library(motis-accessibility-experimental STATIC
             tools/accessibility/experimental.cc)
 target_compile_features(motis-accessibility-experimental PUBLIC cxx_std_23)
@@ -221,6 +221,7 @@ add_executable(motis-accessibility tools/accessibility/main.cc)
 target_compile_features(motis-accessibility PUBLIC cxx_std_23)
 target_link_libraries(motis-accessibility motislib ianatzdb-res
                       motis-accessibility-experimental motis-experimental)
+target_link_options(motis-accessibility PRIVATE "LINKER:--wrap=main")
 set_property(TARGET motis-accessibility PROPERTY RULE_LAUNCH_LINK
   "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-accessibility-experimental.a libmotis-experimental.a --")
 

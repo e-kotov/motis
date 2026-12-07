@@ -439,7 +439,8 @@ Where the rules act:
   --experimental-rules` and `connectors`/`direct --seconds` are handed over once,
   at the start, to copies with the rules: `src/experimental/` (the search with
   Nigiri's slack, the seconds walks, the endpoint's `compute`) and
-  `tools/accessibility/experimental.cc` (the command line). They are static
+  `tools/accessibility/experimental.cc` (the command line, entered through the
+  linker option `--wrap=main`, so `main.cc` is unchanged). They are static
   libraries that `cmake/link_last.sh` moves to the end of each executable's link
   line, so template code they share with the stock code keeps the definitions the
   linker took without them. Earlier layouts (the rules inside the stock files, as a

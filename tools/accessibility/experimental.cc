@@ -1,8 +1,9 @@
 // motis-accessibility with the experimental rules: `route
 // --experimental-rules`, `connectors --seconds` and `direct --seconds`
-// (tools/accessibility/README.md, "Experimental rules"). main.cc dispatches
-// such command lines here, so main.cc, and the code the compiler generates for
-// its routing worker, are as without the rules. This file is a copy of
+// (tools/accessibility/README.md, "Experimental rules"). The executable is
+// linked with --wrap=main: the program starts in __wrap_main below, which runs
+// such command lines here and every other one in main.cc's main
+// (__real_main), so main.cc is unchanged. This file is a copy of
 // main.cc with the rules added (route's worker calls
 // route_origin_board_slack for boardSlack60; floorWalks reads the seconds
 // column); it is compiled into a library linked after motislib. Keep it in
@@ -2747,6 +2748,8 @@ int cmd_route(args const& a) {
 
 }  // namespace
 
+namespace {
+
 bool motis_accessibility_is_experimental(int const ac, char** av) {
   if (ac < 2) {
     return false;
@@ -2802,4 +2805,15 @@ int motis_accessibility_experimental(int ac, char** av) {
     fmt::println(stderr, "error: {}", e.what());
     return 2;
   }
+}
+
+}  // namespace
+
+extern "C" int __real_main(int, char**);
+
+extern "C" int __wrap_main(int ac, char** av) {
+  if (motis_accessibility_is_experimental(ac, av)) {
+    return motis_accessibility_experimental(ac, av);
+  }
+  return __real_main(ac, av);
 }

@@ -481,12 +481,6 @@ namespace {
 
 enum class product { kMatrix, kPercentiles, kAccessibility, kJourneys };
 
-template <typename T>
-acc::search_worker<T>& thread_worker() {
-  thread_local auto w = acc::search_worker<T>{};
-  return w;
-}
-
 acc::floor_egress_cache& floor_cache() {
   static auto c = acc::floor_egress_cache{};
   return c;
@@ -882,7 +876,10 @@ net::reply accessibility_ep::compute_experimental(
   auto const run = [&](auto const type_tag) {
     using T = std::decay_t<decltype(type_tag)>;
     constexpr auto kUnreachableT = acc::search_worker<T>::kUnreachableT;
-    auto& w = thread_worker<T>();
+    // one work area per request (no thread_local here: a further thread-local
+    // object would move every thread-local offset of the stock code)
+    auto w_storage = acc::search_worker<T>{};
+    auto& w = w_storage;
     w.resize(static_cast<std::size_t>(dep_count), n_dests, with_transfers,
              with_via);
     w.jc_.st_ = acc::journey_stats{};
