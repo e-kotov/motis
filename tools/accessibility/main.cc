@@ -80,6 +80,8 @@
 #include "motis/rental_options.h"
 #include "motis/timetable/modes_to_clasz_mask.h"
 
+#include "experimental.h"
+
 namespace fs = std::filesystem;
 namespace n = nigiri;
 namespace macc = motis::accessibility;
@@ -449,55 +451,6 @@ std::vector<connector> read_connectors(fs::path const& p) {
   return out;
 }
 
-// Experimental floorWalks rule: a connector file with the exact walk seconds
-// (`connectors --seconds` / `direct --seconds`: point,stop,minutes,seconds,
-// minutes = ceil(seconds / 60)); every row costs floor(seconds / 60) minutes.
-std::vector<connector> read_connectors_floor_walks(fs::path const& p) {
-  auto in = std::ifstream{p};
-  if (!in) {
-    throw std::runtime_error(fmt::format("cannot open {}", p.string()));
-  }
-  auto line = std::string{};
-  std::getline(in, line);
-  if (!line.empty() && line.back() == '\r') {
-    line.pop_back();
-  }
-  if (line != "point,stop,minutes,seconds") {
-    throw std::runtime_error(fmt::format(
-        "{}: floorWalks needs the header point,stop,minutes,seconds "
-        "(connectors/direct --seconds)",
-        p.string()));
-  }
-  auto out = std::vector<connector>{};
-  while (std::getline(in, line)) {
-    if (!line.empty() && line.back() == '\r') {
-      line.pop_back();
-    }
-    if (line.empty()) {
-      continue;
-    }
-    auto const parts = split(line, ',');
-    if (parts.size() != 4U) {
-      throw std::runtime_error(fmt::format("bad connector line '{}'", line));
-    }
-    auto const minutes = parse_num<std::uint16_t>(parts[2]);
-    auto const seconds = parse_num<std::int64_t>(parts[3]);
-    if (seconds < 0 || (seconds + 59) / 60 != minutes) {
-      throw std::runtime_error(fmt::format(
-          "{}: minutes != ceil(seconds / 60) in '{}'", p.string(), line));
-    }
-    if (minutes > kMaxCap) {
-      throw std::runtime_error(fmt::format(
-          "{}: connector minutes {} > {} in '{}'", p.string(), minutes,
-          kMaxCap, line));
-    }
-    out.push_back({parse_num<std::uint32_t>(parts[0]),
-                   parse_num<std::uint32_t>(parts[1]),
-                   static_cast<std::uint16_t>(
-                       macc::floor_walk_minutes(seconds))});
-  }
-  return out;
-}
 
 // ---------------------------------------------------------------- data
 struct loaded {
@@ -1032,35 +985,9 @@ int cmd_connectors(args const& a) {
   auto const n_threads =
       static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
   auto const out_path = a.str("out");
-  // --seconds: a fourth column with the exact osr walk seconds of each row
-  // (its minutes are the rounded-up seconds; the rows are the same)
-  auto const with_seconds = a.has("seconds");
-  if (with_seconds && a.has("stop-points")) {
-    throw std::runtime_error("--seconds needs --points");
-  }
   a.check_all_used();
 
   auto const t = clock_t_::now();
-  if (with_seconds) {
-    auto const results = macc::compute_connector_seconds(
-        *r, points, dir, max, max_matching, params, std::max(1U, n_threads));
-    auto out = std::ofstream{out_path};
-    out << "point,stop,minutes,seconds\n";
-    auto n = std::size_t{0U};
-    for (auto i = 0U; i != points.size(); ++i) {
-      for (auto const& c : results[i]) {
-        out << i << ',' << c.stop_ << ',' << (c.seconds_ + 59) / 60 << ','
-            << c.seconds_ << '\n';
-        ++n;
-      }
-    }
-    fmt::println(stderr,
-                 "connectors: dir={} points={} connectors={} seconds=1 "
-                 "load_ms={:.1f} compute_ms={:.1f} peak_rss_kb={}",
-                 dir_str, points.size(), n, l.load_ms_, ms_since(t),
-                 peak_rss_kb());
-    return 0;
-  }
   auto const results = macc::compute_connectors(
       *r, points, dir, max, max_matching, params, std::max(1U, n_threads));
   auto out = std::ofstream{out_path};
@@ -1096,28 +1023,15 @@ int cmd_direct(args const& a) {
   auto const n_threads =
       static_cast<unsigned>(a.checked("threads", 1, 1, 4096));
   auto const out_path = a.str("out");
-  // --seconds: a fourth column with the exact osr walk seconds (truncated to
-  // whole seconds) of each row
-  auto const with_seconds = a.has("seconds");
   a.check_all_used();
 
   auto const t = clock_t_::now();
   auto results =
       std::vector<std::vector<std::pair<std::uint32_t, std::uint16_t>>>(
           origins.size());
-  auto seconds = std::vector<std::vector<std::int64_t>>(origins.size());
   auto next = std::atomic_size_t{0U};
   auto worker = [&]() {
     for (auto i = next++; i < origins.size(); i = next++) {
-      if (with_seconds) {
-        for (auto const& [d, sec] :
-             macc::compute_direct_seconds(*r, origins[i], dests, max_seconds,
-                                          radius, max_matching, params)) {
-          results[i].emplace_back(d, static_cast<std::uint16_t>(0U));
-          seconds[i].push_back(sec);
-        }
-        continue;
-      }
       results[i] = macc::compute_direct(*r, origins[i], dests, max_seconds,
                                         radius, max_matching, params);
     }
@@ -1130,19 +1044,9 @@ int cmd_direct(args const& a) {
     th.join();
   }
   auto out = std::ofstream{out_path};
-  // "stop" column holds the destination index
-  out << (with_seconds ? "point,stop,minutes,seconds\n" : "point,stop,minutes\n");
+  out << "point,stop,minutes\n";  // "stop" column holds the destination index
   auto n = std::size_t{0U};
   for (auto i = 0U; i != origins.size(); ++i) {
-    if (with_seconds) {
-      for (auto k = 0U; k != results[i].size(); ++k) {
-        // minutes as compute_direct rounds them: up from the osr seconds
-        out << i << ',' << results[i][k].first << ','
-            << (seconds[i][k] + 59) / 60 << ',' << seconds[i][k] << '\n';
-        ++n;
-      }
-      continue;
-    }
     for (auto const& [d, m] : results[i]) {
       out << i << ',' << d << ',' << m << '\n';
       ++n;
@@ -2270,39 +2174,6 @@ int cmd_route(args const& a) {
         "Nigiri whose one_to_all does not take a caller state");
   }
 
-  // --experimental-rules NAME[,NAME] (off by default; README "Experimental
-  // rules"): boardSlack60 (a vehicle is boardable only if it departs more
-  // than 60 s after the ready time, at every boarding) and floorWalks (access,
-  // egress and direct walks cost floor(seconds / 60); the connector files
-  // need the seconds column of `connectors/direct --seconds`).
-  auto const rules_arg = a.str("experimental-rules", "");
-  auto board_slack = false;
-  auto floor_walks = false;
-  for (auto const x : split(rules_arg, ',')) {
-    if (x == "boardSlack60") {
-      board_slack = true;
-    } else if (x == "floorWalks") {
-      floor_walks = true;
-    } else if (!x.empty()) {
-      throw std::runtime_error(fmt::format(
-          "unknown --experimental-rules entry {} (known: boardSlack60, "
-          "floorWalks)",
-          x));
-    }
-  }
-  if (board_slack && (journeys || egress_stats || (!reuse_state && !range))) {
-    throw std::runtime_error(
-        "boardSlack60 needs --reuse-state or --range, without --journeys and "
-        "--egress-stats");
-  }
-  auto const rules_json =
-      board_slack || floor_walks
-          ? fmt::format(",\"experimental_rules\":\"{}{}{}\"",
-                        board_slack ? "boardSlack60" : "",
-                        board_slack && floor_walks ? "," : "",
-                        floor_walks ? "floorWalks" : "")
-          : std::string{};
-
   // r5r-style outputs (--r5r-out DIR): per origin, over the departures of the
   // window, percentiles of travel time to each destination (ttm.bin) and, with
   // --opportunities, accessibility per percentile and cutoff
@@ -2347,18 +2218,16 @@ int cmd_route(args const& a) {
   }
 
   auto const t_conn = clock_t_::now();
-  auto const read_conn = [&](std::string const& path) {
-    return floor_walks ? read_connectors_floor_walks(path)
-                       : read_connectors(path);
-  };
-  auto const access = csr::build(read_conn(a.str("access")), n_origins, false);
+  auto const access =
+      csr::build(read_connectors(a.str("access")), n_origins, false);
   auto egress = csr{};
   auto direct = csr{};
   if (!target_stops) {
-    egress = csr::build(read_conn(a.str("egress")), tt.n_locations(), true);
+    egress =
+        csr::build(read_connectors(a.str("egress")), tt.n_locations(), true);
     egress.sort_by_minutes();  // the egress loop stops at the cap
     if (a.has("direct")) {
-      direct = csr::build(read_conn(a.str("direct")), n_origins, false);
+      direct = csr::build(read_connectors(a.str("direct")), n_origins, false);
     } else {
       direct.begin_.assign(n_origins + 1U, 0U);
     }
@@ -2505,23 +2374,11 @@ int cmd_route(args const& a) {
       }
       auto const db = target_stops ? 0U : direct.begin_[o];
       auto const de = target_stops ? 0U : direct.begin_[o + 1U];
-      // boardSlack60: the search compiled in its own translation unit
-      // (macc::route_origin_board_slack); a run-time branch, so this loop has
-      // one instantiation per cell type and statistics setting
-      if (board_slack) {
-        macc::route_origin_board_slack(
-            tt, settings, starts,
-            std::span<std::uint32_t const>{direct.value_.data() + db, de - db},
-            std::span<std::uint16_t const>{direct.minutes_.data() + db,
-                                           de - db},
-            egress, n_dests, w, tm);
-      } else {
-        macc::route_origin<kStats>(
-            tt, settings, starts,
-            std::span<std::uint32_t const>{direct.value_.data() + db, de - db},
-            std::span<std::uint16_t const>{direct.minutes_.data() + db, de - db},
-            egress, n_dests, n_egress_stops, w, tm, st);
-      }
+      macc::route_origin<kStats>(
+          tt, settings, starts,
+          std::span<std::uint32_t const>{direct.value_.data() + db, de - db},
+          std::span<std::uint16_t const>{direct.minutes_.data() + db, de - db},
+          egress, n_dests, n_egress_stops, w, tm, st);
       if constexpr (kStats) {
         st.add_rows(tt_buf.data(), dep_count, n_dests, kUnreachableT,
                     with_transfers, with_via);
@@ -2665,7 +2522,7 @@ int cmd_route(args const& a) {
       "\"pin_threads\":{},\"allowed_cpus\":\"{}\",\"range\":{},"
       "\"reuse_init_thread_ms\":{:.3f},\"reuse_scan_thread_ms\":{:.3f},\"reuse_"
       "finish_thread_ms\":{:.3f},\"row_init_thread_ms\":{:.3f},"
-      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}{}{}}}",
+      "\"stream_encoding\":\"{}\",\"bitmap_records\":{}{}{}{}}}",
       h.version_, target_stops ? "stops" : "dests", egress_rounds, origin_from,
       origin_to, n_dests, dep_count, n_threads, discard, max_travel,
       static_cast<int>(max_transfers), n_queries.load(), l.load_ms_, conn_ms,
@@ -2674,7 +2531,7 @@ int cmd_route(args const& a) {
       macc::kHasReusableOneToAll<n::timetable>, pin_threads, fmt::join(cpus, " "),
       range, reuse_init_ns.load() / 1e6, reuse_scan_ns.load() / 1e6,
       reuse_finish_ns.load() / 1e6, init_ns.load() / 1e6, stream_encoding,
-      bitmap_records.load(), rules_json,
+      bitmap_records.load(),
       row_digest ? fmt::format(",\"row_digest\":{{\"sum\":\"{:016x}\","
                                "\"xor\":\"{:016x}\",\"records\":{},"
                                "\"thread_ms\":{:.3f}}}",
@@ -2742,6 +2599,9 @@ int main(int ac, char** av) {
                  "usage: motis-accessibility <stops|connectors|direct|route> "
                  "--data DIR [options]\n(see tools/accessibility/README.md)");
     return 1;
+  }
+  if (motis_accessibility_is_experimental(ac, av)) {
+    return motis_accessibility_experimental(ac, av);
   }
   try {
     auto const cmd = std::string_view{av[1]};

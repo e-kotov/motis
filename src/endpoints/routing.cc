@@ -84,8 +84,6 @@ using namespace std::chrono_literals;
 
 namespace motis::ep {
 
-thread_local std::vector<std::int64_t>* walk_offset_seconds_sink = nullptr;
-
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables)
 boost::thread_specific_ptr<osr::bitvec<osr::node_idx_t>> blocked;
 
@@ -484,10 +482,6 @@ std::vector<n::routing::offset> get_offsets(
                                n::duration_t{static_cast<unsigned>(
                                    std::ceil(p->duration_.count() / 60.0))},
                                mode);
-          if (walk_offset_seconds_sink != nullptr && m == api::ModeEnum::WALK) {
-            walk_offset_seconds_sink->push_back(
-                static_cast<std::int64_t>(p->duration_.count()));
-          }
         }
       }
     }

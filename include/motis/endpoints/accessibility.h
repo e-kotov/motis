@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
 
 #include "net/web_server/query_router.h"
@@ -9,9 +10,9 @@
 #include "motis/endpoints/routing.h"
 #include "motis/fwd.h"
 
-namespace motis::accessibility {
-struct floor_egress_cache;
-}  // namespace motis::accessibility
+namespace boost::json {
+class object;
+}  // namespace boost::json
 
 namespace motis::ep {
 
@@ -29,6 +30,11 @@ struct accessibility_ep {
   net::reply prepare(net::route_request const&) const;
   net::reply list(net::route_request const&) const;
   net::reply compute(net::route_request const&) const;
+  // A request with `experimentalRules`: src/experimental/accessibility_endpoint.cc
+  net::reply compute_experimental(net::route_request const&,
+                                  boost::json::object const& body,
+                                  std::chrono::steady_clock::time_point
+                                      deadline) const;
 
   config const& config_;
   routing routing_;
@@ -36,9 +42,6 @@ struct accessibility_ep {
   std::shared_ptr<motis::accessibility::destination_store> store_;
   std::shared_ptr<std::atomic_uint> in_flight_;
   unsigned max_concurrent_;
-  // experimental floorWalks rule: floored egress walks of the stored sets,
-  // computed on first use (the stored sets keep the stock minutes)
-  std::shared_ptr<motis::accessibility::floor_egress_cache> floor_egress_;
 };
 
 }  // namespace motis::ep

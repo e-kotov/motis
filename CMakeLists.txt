@@ -139,6 +139,7 @@ target_link_libraries(itinerary-id-proto protobuf::libprotobuf)
 
 # --- LIB ---
 file(GLOB_RECURSE motislib-files src/*.cc)
+list(FILTER motislib-files EXCLUDE REGEX "/src/experimental/")
 add_library(motislib ${motislib-files})
 target_include_directories(motislib PUBLIC include)
 target_include_directories(
@@ -170,6 +171,17 @@ target_link_libraries(motislib
     "$<${_MOTIS_STACKTRACE_ON}:Boost::stacktrace_from_exception>"
 )
 
+# --- EXPERIMENTAL ACCESSIBILITY RULES (src/experimental) ---
+# Off by default (tools/accessibility/README.md, "Experimental rules"). A
+# library of its own that cmake/link_last.sh moves to the end of each
+# executable's link line: motislib's objects come first, so template code they
+# share with these files keeps the definitions it has without the rules (the
+# linker keeps the first definition on the line).
+file(GLOB motis-experimental-files src/experimental/*.cc)
+add_library(motis-experimental STATIC ${motis-experimental-files})
+target_compile_features(motis-experimental PUBLIC cxx_std_23)
+target_compile_options(motis-experimental PRIVATE ${motis-compile-options})
+target_link_libraries(motis-experimental PUBLIC motislib)
 
 # --- EXE ---
 execute_process(
@@ -188,16 +200,29 @@ target_link_libraries(motis
     ianatzdb-res
     tiles_server_res-res
     address_formatting_res-res
+    motis-experimental
 )
+set_property(TARGET motis PROPERTY RULE_LAUNCH_LINK
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-experimental.a --")
 
 if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "AppleClang")
     target_link_options(motis PRIVATE -Wl,-no_deduplicate)
 endif()
 
 # --- ACCESSIBILITY BATCH (offline many-origin adapter, tools/accessibility) ---
+# The experimental command lines (tools/accessibility/experimental.cc) are a
+# library linked last, as motis-experimental, so main.cc compiles and links as
+# without them.
+add_library(motis-accessibility-experimental STATIC
+            tools/accessibility/experimental.cc)
+target_compile_features(motis-accessibility-experimental PUBLIC cxx_std_23)
+target_link_libraries(motis-accessibility-experimental PUBLIC motis-experimental)
 add_executable(motis-accessibility tools/accessibility/main.cc)
 target_compile_features(motis-accessibility PUBLIC cxx_std_23)
-target_link_libraries(motis-accessibility motislib ianatzdb-res)
+target_link_libraries(motis-accessibility motislib ianatzdb-res
+                      motis-accessibility-experimental motis-experimental)
+set_property(TARGET motis-accessibility PROPERTY RULE_LAUNCH_LINK
+  "${CMAKE_CURRENT_SOURCE_DIR}/cmake/link_last.sh libmotis-accessibility-experimental.a libmotis-experimental.a --")
 
 # --- TEST ---
 add_library(motis-generated INTERFACE)
@@ -210,6 +235,7 @@ file(GLOB_RECURSE motis-test-files test/*.cc)
 add_executable(motis-test ${motis-test-files})
 target_link_libraries(motis-test
     motislib
+    motis-experimental
     gmock
     web-server
     ianatzdb-res

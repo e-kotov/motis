@@ -89,48 +89,11 @@ std::vector<std::vector<point_connector>> compute_connectors(
     std::chrono::steady_clock::time_point deadline =
         std::chrono::steady_clock::time_point::max());
 
-// The same connectors with the exact osr street duration in seconds instead
-// of whole minutes (per location the shortest; WALK only). Used by the
-// experimental floorWalks rule and `connectors --seconds`.
-struct point_connector_seconds {
-  std::uint32_t stop_;
-  std::int64_t seconds_;
-};
-
-std::vector<std::vector<point_connector_seconds>> compute_connector_seconds(
-    ep::routing const&,
-    std::span<place_t const> points,
-    osr::direction,
-    std::chrono::seconds max,
-    double max_matching_distance,
-    osr_parameters const&,
-    unsigned n_threads,
-    std::chrono::steady_clock::time_point deadline =
-        std::chrono::steady_clock::time_point::max());
-
-// Experimental floorWalks rule: a walk of `seconds` costs floor(seconds / 60)
-// whole minutes (the stock cost is the rounded-up minutes). Which walks exist
-// does not change: they are admitted by the stock rule.
-constexpr std::uint32_t floor_walk_minutes(std::int64_t const seconds) {
-  return static_cast<std::uint32_t>(seconds / 60);
-}
-
 // Direct walks from `origin` to every destination within `radius_m`
 // straight-line distance: stock motis::ep::one_to_many_direct (WALK, FOOT),
 // durations rounded up to whole minutes. Returns (destination, minutes) in
 // destination order for the destinations reached within `max_seconds`.
 std::vector<std::pair<std::uint32_t, std::uint16_t>> compute_direct(
-    ep::routing const&,
-    geo::latlng const& origin,
-    std::span<geo::latlng const> dests,
-    double max_seconds,
-    double radius_m,
-    double max_matching_distance,
-    osr_parameters const&);
-
-// compute_direct with the exact osr duration in whole seconds (truncated) of
-// the same walks instead of the rounded-up minutes.
-std::vector<std::pair<std::uint32_t, std::int64_t>> compute_direct_seconds(
     ep::routing const&,
     geo::latlng const& origin,
     std::span<geo::latlng const> dests,
