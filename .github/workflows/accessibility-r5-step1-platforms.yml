@@ -32,8 +32,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          toolset: "14.44"
       - name: Configure (MSVC, Release)
         run: |
+          cl.exe 2>&1 | Select-Object -First 1
           cmake -GNinja -S . -B build -DCMAKE_BUILD_TYPE=Release -DMOTIS_MIMALLOC=ON -DNO_BUILDCACHE=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Select-String -Path build\CMakeCache.txt -Pattern 'CMAKE_CXX_COMPILER_ID|MOTIS_EXPERIMENTAL_LINK_LAST|CMAKE_LINKER:'
