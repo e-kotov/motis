@@ -1110,8 +1110,8 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
         }
       }
       // boardSlack60: the search compiled in its own translation unit
-      // (acc::route_origin_board_slack); one instantiation of this loop per
-      // cell type keeps the stock search compiled as without the rule
+      // (acc::route_origin_board_slack); a run-time branch, so this loop has
+      // one instantiation per cell type, as without the rule
       if (rules.board_slack_) {
         acc::route_origin_board_slack(tt, settings, starts, direct_dest,
                                       direct_min, egress, n_dests, w, tm);

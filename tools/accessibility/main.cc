@@ -2506,8 +2506,8 @@ int cmd_route(args const& a) {
       auto const db = target_stops ? 0U : direct.begin_[o];
       auto const de = target_stops ? 0U : direct.begin_[o + 1U];
       // boardSlack60: the search compiled in its own translation unit
-      // (macc::route_origin_board_slack); one instantiation of this loop per
-      // cell type and statistics setting keeps the stock search unchanged
+      // (macc::route_origin_board_slack); a run-time branch, so this loop has
+      // one instantiation per cell type and statistics setting
       if (board_slack) {
         macc::route_origin_board_slack(
             tt, settings, starts,
