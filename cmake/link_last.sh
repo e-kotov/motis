@@ -116,7 +116,11 @@ def is_response_file_ref(tok: str) -> bool:
     return False
 
 
-def read_rsp_recursive(path: str, stack: tuple[str, ...]) -> list[str]:
+def read_rsp_recursive(
+    path: str,
+    stack: tuple[str, ...],
+    seen_all_rsp_realpaths: set[str],
+) -> list[str]:
     if len(stack) >= MAX_RSP_DEPTH:
         raise LinkLastError(
             f"response file nesting depth exceeded ({MAX_RSP_DEPTH}): {path}"
@@ -128,6 +132,9 @@ def read_rsp_recursive(path: str, stack: tuple[str, ...]) -> list[str]:
     real = os.path.realpath(path)
     if real in stack:
         raise LinkLastError(f"response file cycle detected: {path}")
+    if real in seen_all_rsp_realpaths:
+        raise LinkLastError(f"overlapping response file reference: {path}")
+    seen_all_rsp_realpaths.add(real)
     try:
         with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
             text = f.read()
@@ -139,7 +146,9 @@ def read_rsp_recursive(path: str, stack: tuple[str, ...]) -> list[str]:
     next_stack = stack + (real,)
     for tok in raw_tokens:
         if is_response_file_ref(tok):
-            out.extend(read_rsp_recursive(tok[1:], next_stack))
+            out.extend(
+                read_rsp_recursive(tok[1:], next_stack, seen_all_rsp_realpaths)
+            )
         else:
             out.append(tok)
     return out
@@ -210,21 +219,19 @@ def main(argv: list[str]) -> None:
     cli_args = cmd[1:]
 
     # Parse top-level CLI args and any @rsp files without modifying disk.
+    # Track every response file realpath referenced anywhere across top-level
+    # CLI args and nested @file inclusions in one shared set so any overlap
+    # (duplicate top-level, nested+top-level, or shared nested @common.rsp)
+    # fails closed before modifying any file or recording any order.
     # Each entry is either ("tok", str) or ("rsp", orig_arg, rsp_path, list[str]).
     entries: list[tuple] = []
     rsp_indices: list[int] = []
-    seen_top_rsp_realpaths: set[str] = set()
+    seen_all_rsp_realpaths: set[str] = set()
 
     for arg in cli_args:
         if is_response_file_ref(arg):
             rsp_path = arg[1:]
-            real = os.path.realpath(rsp_path)
-            if real in seen_top_rsp_realpaths:
-                raise LinkLastError(
-                    f"duplicate top-level response file on link line: {rsp_path}"
-                )
-            seen_top_rsp_realpaths.add(real)
-            toks = read_rsp_recursive(rsp_path, ())
+            toks = read_rsp_recursive(rsp_path, (), seen_all_rsp_realpaths)
             rsp_indices.append(len(entries))
             entries.append(("rsp", arg, rsp_path, toks))
         else:
