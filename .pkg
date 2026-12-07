@@ -35,8 +35,8 @@
   branch=master
   commit=d1d445326a5d3ec77e14394fee60962d08894ba0
 [nigiri]
-  url=git@github.com:motis-project/nigiri.git
-  branch=master
+  url=git@github.com:e-kotov/nigiri.git
+  branch=feat/accessibility-r5-step1
   commit=a89c4b651f45761f10571ebe36f6e173b64f7cc6
 [openapi-cpp]
   url=git@github.com:triptix-tech/openapi-cpp.git
