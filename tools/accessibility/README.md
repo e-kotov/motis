@@ -293,32 +293,35 @@ JSON has no `histograms` field.
   a 120-minute cap it drops bin 120, which R5 cannot hold because its travel-time
   limit is strict. Caps above 120 have no R5 equivalent. Walks are whole minutes
   rounded up here, so a 61-second walk is in bin 2, where R5 would put it in bin 1.
-- **Cost, measured.** The histogram code is in `histogram_writer.cc`, and the
-  routing worker reaches it through a compile-time hook, so the worker built without
-  histograms does not contain the call. The compiler still generates somewhat
-  different code for that worker and for the per-origin reduction than before the
-  option existed, because `main.cc` now also instantiates the worker with
-  histograms; and the speed of this code depends strongly on its placement (the
-  same worker machine code ran its egress loop in 24.8 or 33.8 worker-seconds in
-  two builds). `CMakeLists.txt` therefore builds the tool's own objects, and only
-  those, with `-falign-functions=64 -falign-loops=64` (GCC and Clang;
-  `-DMOTIS_ACCESSIBILITY_ALIGN=OFF` switches it off).
+- **Where the code is, and the cost.** `main.cc` is the code before histograms
+  existed except for the dispatch in `main()`. `route --histograms` runs
+  `histogram_worker.cc`, which holds copies of `cmd_route`'s option parsing, its
+  helpers and its routing worker plus the histogram call; `histogram_writer.cc`
+  writes the file and `route_files.cc` holds the overwrite check. These three files
+  are a static library that `link_ext_last.sh` moves to the end of the link line,
+  so template code `main.cc` shares with MOTIS and Nigiri keeps the definitions
+  chosen before. In the optimised build, the machine code of `main.cc`'s routing
+  worker, its RAPTOR search, range and reuse helpers and its per-origin reduction
+  is identical to the code before histograms. Their addresses differ, though, and
+  this code's speed depends on placement.
   - Benchmark: EE 1,000-origin sample, 16,630 destinations, cap 120, 8 threads; 120
     departures (07:00–08:59, p10–p90) and one departure (07:30, p50, with
     `--reuse-state` and with `--range`); 20 repetitions in shuffled order; two
-    independent default-flag builds of the code before histograms as the
-    reference. Statistic: one-sided 95 % bootstrap upper bound of the option-off
-    routing wall time (`route_wall_ms`) relative to the reference, net of the
-    build-to-build A/A difference. Margins stated beforehand: 1 % (120 departures),
-    3 % (one departure).
-  - Result for this build: +0.14 % with 120 departures (passes); +3.8 % and +3.9 %
-    with one departure, with `--reuse-state` and with `--range` (fails the 3 % margin;
-    medians +2.8 % and +2.4 %, about 2–3 ms per 1,000-origin run, in the per-origin
-    reduction and egress loops). Without the alignment flags the option-off path
-    was 7.6 % slower with 120 departures.
-  - With the option on: about 3 % longer than with it off (120 departures: 9.61 s
-    against 9.32 s routing wall; one departure: 3–4 %). Peak memory 237 MiB on
-    against 220 MiB off with 120 departures (184 against 180 MiB with one). The
+    independent builds of the code before histograms as the reference. Statistic:
+    one-sided 95 % bootstrap upper bound of the option-off routing wall time
+    (`route_wall_ms`) relative to the reference, net of the build-to-build A/A
+    difference. Margins stated beforehand: 1 % (120 departures), 3 % (one
+    departure).
+  - Result for this build (alignment option off): one departure passes
+    (`--reuse-state` −1.0 %, `--range` +2.4 %); 120 departures fails (+2.25 %;
+    median +1.8 %). Its stage times differ from the reference although the code is
+    the same (routing kernel +8.5 %, egress loop −11 %, reduction +12 % of worker
+    time), the signature of code placement. With
+    `-DMOTIS_ACCESSIBILITY_ALIGN=ON` (64-byte alignment of the tool's objects):
+    +1.9 %, +1.8 % and +2.7 %, failing the 1 % margin at 120 departures.
+  - With the option on: about 4 % longer than with it off (120 departures: 10.06 s
+    against 9.68 s routing wall; one departure: 4–6 %). Peak memory 234 MiB on
+    against 216 MiB off with 120 departures (184 against 182 MiB with one). The
     histogram file has 20,968,908 bytes for 120 departures and 1,230,372 bytes for
     one (dense 120-bin `int32` storage would take about 8 GB).
 - **Outputs never overwrite each other or an input.** `route` rejects (exit 2,
@@ -331,10 +334,11 @@ JSON has no `histograms` field.
   most 40 links); existing files also by identity (hard links); and paths that
   differ only in letter case are rejected too, because they are one file on a
   case-insensitive file system.
-- **Options.** Works with or without `--r5r-out` and `--out`, and also with
-  `--discard`. Incompatible with `--cutoff-masks`, which has no departure ×
-  destination table. Counts are `u16`, so at most 65,535 departures. The timing JSON
-  reports `histograms.bytes` and `histograms.thread_ms`; that time is also in
+- **Options.** Works with or without `--r5r-out`, and also with `--discard`.
+  Refused together with `--out`, `--with-transfers`, `--with-egress-stop`,
+  `--target stops`, `--egress-stats`, `--row-digest` and `--cutoff-masks` (exit 2).
+  Counts are `u16`, so at most 65,535 departures. The timing JSON reports
+  `histograms.bytes` and `histograms.thread_ms`; that time is also in
   `write_thread_ms`.
 - **File (little-endian, no padding).**
   - Header, 32 bytes: `char[8]` magic `VRHISTO1`, `u32` version 1, `u32` n_dests,
