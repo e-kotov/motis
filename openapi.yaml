@@ -6765,6 +6765,8 @@ components:
             `floorWalks`: access, egress and direct walks cost floor(seconds / 60) minutes instead
             of the rounded-up minutes; which walks exist does not change.
             `boardSlack60` is not available for `journeys`.
+            Omit the field (or send an empty list) for no rules. Do not send `null`: the schema
+            type is an array; the server treats `null` like an omitted field.
           type: array
           items:
             type: string

@@ -447,9 +447,17 @@ Where the rules act:
   compile-time or a run-time branch) changed the stock per-origin loops' machine
   code, and the option-off endpoint became 3 to 8 % slower on 120 departures.
   Change the copies together with their originals. The link order and
-  `--wrap=main` are used with GCC or Clang on non-Apple Unix systems; elsewhere
-  (MSVC, Apple) the library is linked normally, the server's rules work, and
-  `motis-accessibility` has no experimental command lines.
+  `--wrap=main` are used with GCC or Clang and a GNU-compatible linker (GNU ld,
+  gold, lld or mold, as CMake 3.29 or later reports it) on non-Apple Unix
+  systems; elsewhere the library is linked normally and `motis-accessibility`
+  has no experimental command lines.
+- What was tested: the machine-code identity of the stock code with the rules
+  absent is claimed only for the Linux build tested here (GCC 13, musl, GNU ld,
+  `linux-amd64-release`), where it was checked function by function. A fork CI
+  run built `motis` and `motis-test` on macOS (AppleClang; all 237 tests pass)
+  and with MSVC 14.44 on Windows (built; the tests did not run). The batch tool
+  `motis-accessibility` was not built on either: it uses Linux CPU-affinity
+  calls.
 - `"experimentalRules": []` (or `null`) is the same as no rules: the request
   takes the stock path.
 - The exact walk seconds come from the osr searches that `get_offsets` keeps when
