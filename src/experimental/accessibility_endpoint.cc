@@ -1,14 +1,17 @@
 // Experimental rules of POST /api/experimental/accessibility (off by default;
-// tools/accessibility/README.md, "Experimental rules"). accessibility_ep::compute
-// (src/endpoints/accessibility.cc) hands a request with `experimentalRules` to
-// compute_experimental below, a copy of compute with the rules; the anonymous
-// namespace holds copies of that file's helpers. compute and its per-origin
-// loop are thus compiled as without the rules. Part of the library linked after
+// tools/accessibility/README.md, "Experimental rules"). motis_instance
+// (include/motis/motis_instance.h) routes POST /api/experimental/accessibility
+// through dispatch_accessibility_compute below: requests without active
+// `experimentalRules` go straight to stock accessibility_ep::compute
+// (src/endpoints/accessibility.cc, untouched); requests with
+// `experimentalRules` run compute_experimental below. The anonymous namespace
+// holds copies of that file's helpers. Part of the library linked after
 // motislib. Keep the copies in step with the originals.
 
 #include "motis/endpoints/accessibility.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -74,14 +77,13 @@ namespace motis::ep {
 
 namespace {
 
-
 std::optional<double> number(json::object const& o, std::string_view key) {
   auto const* v = o.if_contains(key);
   if (v == nullptr || v->is_null()) {
     return std::nullopt;
   }
-  utl::verify<net::bad_request_exception>(v->is_number(),
-                                          "{} must be a number", key);
+  utl::verify<net::bad_request_exception>(v->is_number(), "{} must be a number",
+                                          key);
   return v->to_number<double>();
 }
 
@@ -149,9 +151,8 @@ std::optional<std::vector<int>> integers(json::object const& o,
       v->is_array(), "{} must be an array of integers", key);
   auto out = std::vector<int>{};
   for (auto const& x : v->as_array()) {
-    utl::verify<net::bad_request_exception>(x.is_number(),
-                                            "{} must be an array of integers",
-                                            key);
+    utl::verify<net::bad_request_exception>(
+        x.is_number(), "{} must be an array of integers", key);
     auto const d = x.to_number<double>();
     utl::verify<net::bad_request_exception>(
         std::isfinite(d) && std::trunc(d) == d && std::abs(d) < 1e9,
@@ -240,7 +241,6 @@ net::reply respond(net::route_request const& req,
   return res;
 }
 
-
 // Walking connectors of many points; past the request deadline no further
 // walking search starts and the request ends with 422.
 std::vector<std::vector<acc::point_connector>> connectors_before(
@@ -277,9 +277,8 @@ std::vector<std::vector<acc::point_connector_seconds>> connector_seconds_before(
     unsigned const max_request_seconds,
     std::string_view const what) {
   try {
-    return acc::compute_connector_seconds(r, points, dir, max,
-                                          max_matching_distance, params, 1U,
-                                          deadline);
+    return acc::compute_connector_seconds(
+        r, points, dir, max, max_matching_distance, params, 1U, deadline);
   } catch (acc::deadline_exceeded const& e) {
     throw net::too_many_exception{fmt::format(
         "the request ran longer than {} s while computing {} ({} of {} "
@@ -410,20 +409,19 @@ struct json_journey_sink {
               static_cast<int>(x.time_) - static_cast<int>(jc.start_));
           break;
         case acc::jlabel::kRide: {
-          auto const t = n::transport{n::transport_idx_t{x.a_},
-                                      n::day_idx_t{x.day_}};
+          auto const t =
+              n::transport{n::transport_idx_t{x.a_}, n::day_idx_t{x.day_}};
           auto const route = tt_.transport_route_[t.t_idx_];
           auto const fr = n::rt::frun{
               tt_, nullptr,
-              n::rt::run{.t_ = t,
-                         .stop_range_ = {
-                             n::stop_idx_t{0U},
-                             static_cast<n::stop_idx_t>(
-                                 tt_.route_location_seq_[route].size())}}};
+              n::rt::run{
+                  .t_ = t,
+                  .stop_range_ = {n::stop_idx_t{0U},
+                                  static_cast<n::stop_idx_t>(
+                                      tt_.route_location_seq_[route].size())}}};
           auto const board = n::rt::run_stop{&fr, x.board_};
-          auto const from =
-              to_idx(n::stop{tt_.route_location_seq_[route][x.board_]}
-                         .location_idx());
+          auto const from = to_idx(
+              n::stop{tt_.route_location_seq_[route][x.board_]}.location_idx());
           fmt::format_to(
               std::back_inserter(out_),
               R"({{"type":"ride","from":{},"to":{},"departure":{},)"
@@ -433,7 +431,8 @@ struct json_journey_sink {
               tt_.event_time(t, x.board_, n::event_type::kDep)
                   .time_since_epoch()
                   .count(),
-              to_unix(x.time_), quote(tags_.id(tt_, board, n::event_type::kDep)),
+              to_unix(x.time_),
+              quote(tags_.id(tt_, board, n::event_type::kDep)),
               quote(board.display_name(n::event_type::kDep, lang_)), x.a_,
               x.day_, x.board_, x.alight_);
           break;
@@ -546,23 +545,52 @@ std::shared_ptr<acc::csr const> floor_egress(
   return out;
 }
 
-}  // namespace
+// At most `max` accessibility requests at a time.
+struct slot {
+  slot(std::atomic_uint& c, unsigned const max) : c_{c} {
+    ok_ = c_.fetch_add(1U) < max;
+    if (!ok_) {
+      c_.fetch_sub(1U);
+    }
+  }
+  ~slot() {
+    if (ok_) {
+      c_.fetch_sub(1U);
+    }
+  }
+  slot(slot const&) = delete;
+  slot& operator=(slot const&) = delete;
+  std::atomic_uint& c_;
+  bool ok_;
+};
 
-// Called by compute (which holds the request's concurrency slot) for a body
-// with `experimentalRules`.
-net::reply accessibility_ep::compute_experimental(
+net::reply overloaded(net::route_request const& req, unsigned const max) {
+  auto res = net::string_response(
+      req,
+      fmt::format(R"({{"error":"too many concurrent accessibility requests )"
+                  R"((limit {}); retry later"}})",
+                  max),
+      http_status::too_many_requests);
+  res.set(boost::beast::http::field::retry_after, "1");
+  return res;
+}
+
+// Called by dispatch_accessibility_compute (which holds the request's
+// concurrency slot) for a body with active `experimentalRules`.
+net::reply compute_experimental(
+    accessibility_ep const& ep,
     net::route_request const& req,
     json::object const& body,
-    std::chrono::steady_clock::time_point const deadline) const {
-  auto const& tt = *routing_.tt_;
-  auto const lim = config_.get_accessibility();
-  auto const limits = config_.get_limits();
+    std::chrono::steady_clock::time_point const deadline) {
+  auto const& tt = *ep.routing_.tt_;
+  auto const lim = ep.config_.get_accessibility();
+  auto const limits = ep.config_.get_limits();
 
   // --- destination set
   auto const set_id = string(body, "destinationSet", "");
   utl::verify<net::bad_request_exception>(!set_id.empty(),
                                           "destinationSet is required");
-  auto const set = store_->get(set_id);
+  auto const set = ep.store_->get(set_id);
   utl::verify<net::not_found_exception>(
       set != nullptr,
       "unknown destination set {} (evicted or never prepared on this server; "
@@ -585,7 +613,8 @@ net::reply accessibility_ep::compute_experimental(
   utl::verify<net::bad_request_exception>(
       format == "json" ||
           (format == "binary" &&
-           (prod == product::kMatrix || prod == product::kPercentiles || prod == product::kJourneys)) ||
+           (prod == product::kMatrix || prod == product::kPercentiles ||
+            prod == product::kJourneys)) ||
           (format == "csv" &&
            (prod == product::kJourneys || prod == product::kAccessibility)),
       "format {} is not available for product {} (json: all; binary: matrix, "
@@ -612,8 +641,10 @@ net::reply accessibility_ep::compute_experimental(
     throw net::bad_request_exception{
         fmt::format("time: {} ({})", time_str, e.what())};
   }
-  auto const dep_start = static_cast<std::int64_t>(
-      std::chrono::floor<std::chrono::minutes>(*time).time_since_epoch().count());
+  auto const dep_start =
+      static_cast<std::int64_t>(std::chrono::floor<std::chrono::minutes>(*time)
+                                    .time_since_epoch()
+                                    .count());
   auto const dep_count = integer(body, "departures", 1);
   utl::verify<net::bad_request_exception>(dep_count >= 1,
                                           "departures must be at least 1");
@@ -623,8 +654,8 @@ net::reply accessibility_ep::compute_experimental(
       "config.yml)",
       dep_count, lim.max_departures_);
   auto const dep_step = integer(body, "departureStep", 1);
-  utl::verify<net::bad_request_exception>(
-      dep_step >= 1 && dep_step <= 1440, "departureStep must be in [1, 1440]");
+  utl::verify<net::bad_request_exception>(dep_step >= 1 && dep_step <= 1440,
+                                          "departureStep must be in [1, 1440]");
   {
     auto const ext = tt.external_interval();
     auto const at = [](std::int64_t const m) {
@@ -670,8 +701,8 @@ net::reply accessibility_ep::compute_experimental(
       pre >= 0, "maxPreTransitTime must be non-negative");
   auto const max_pre = std::min(pre, max_prepost);
   auto const direct_s = integer(body, "maxDirectTime").value_or(max_pre);
-  utl::verify<net::bad_request_exception>(
-      direct_s >= 0, "maxDirectTime must be non-negative");
+  utl::verify<net::bad_request_exception>(direct_s >= 0,
+                                          "maxDirectTime must be non-negative");
   auto const max_direct = std::min(
       direct_s,
       static_cast<std::int64_t>(limits.street_routing_max_direct_seconds_));
@@ -688,11 +719,10 @@ net::reply accessibility_ep::compute_experimental(
       journey_tree == "scan" || journey_tree == "native",
       "journeyTree must be scan or native");
   auto const with_transfers =
-      journeys || (prod == product::kMatrix && boolean(body, "withTransfers",
-                                                       false));
-  auto const with_via =
-      journeys || (prod == product::kMatrix && boolean(body, "withEgressStop",
-                                                       false));
+      journeys ||
+      (prod == product::kMatrix && boolean(body, "withTransfers", false));
+  auto const with_via = journeys || (prod == product::kMatrix &&
+                                     boolean(body, "withEgressStop", false));
   utl::verify<net::bad_request_exception>(
       !(journeys && rules.board_slack_),
       "the experimental rule boardSlack60 is not available for journeys");
@@ -764,21 +794,19 @@ net::reply accessibility_ep::compute_experimental(
   auto const access =
       rules.floor_walks_
           ? floored(connector_seconds_before(
-                routing_, origin_places, osr::direction::kForward,
+                ep.routing_, origin_places, osr::direction::kForward,
                 std::chrono::seconds{max_pre}, set->max_matching_distance_,
                 params, deadline, lim.max_request_seconds_,
                 "access walks of the origins"))
-          : connectors_before(routing_, origin_places,
-                              osr::direction::kForward,
-                              std::chrono::seconds{max_pre},
-                              set->max_matching_distance_, params, deadline,
-                              lim.max_request_seconds_,
-                              "access walks of the origins");
+          : connectors_before(
+                ep.routing_, origin_places, osr::direction::kForward,
+                std::chrono::seconds{max_pre}, set->max_matching_distance_,
+                params, deadline, lim.max_request_seconds_,
+                "access walks of the origins");
   auto const floor_egress_csr =
-      rules.floor_walks_
-          ? floor_egress(floor_cache(), routing_, set, tt, deadline,
-                         lim.max_request_seconds_)
-          : nullptr;
+      rules.floor_walks_ ? floor_egress(floor_cache(), ep.routing_, set, tt,
+                                        deadline, lim.max_request_seconds_)
+                         : nullptr;
   auto const& egress = rules.floor_walks_ ? *floor_egress_csr : set->egress_;
   // A direct walk of at most max_direct seconds cannot cover more than
   // speed * max_direct meters between the matched points; each point lies
@@ -890,8 +918,10 @@ net::reply accessibility_ep::compute_experimental(
     auto direct_min = std::vector<std::uint16_t>{};
     auto ttm = std::vector<std::uint16_t>{};
     auto accv = std::vector<double>{};
-    auto file_sink = acc::file_journey_sink{.tt_ = tt, .out_ = out, .binary_ = binary};
-    auto json_sink = json_journey_sink{.tt_ = tt, .tags_ = *tags_, .out_ = out};
+    auto file_sink =
+        acc::file_journey_sink{.tt_ = tt, .out_ = out, .binary_ = binary};
+    auto json_sink =
+        json_journey_sink{.tt_ = tt, .tags_ = *ep.tags_, .out_ = out};
     auto first_row = true;
     auto const row_sep = [&]() {
       out += first_row ? "" : ",";
@@ -914,7 +944,7 @@ net::reply accessibility_ep::compute_experimental(
       direct_min.clear();
       if (max_direct > 0 && rules.floor_walks_) {
         for (auto const& [d, sec] : acc::compute_direct_seconds(
-                 routing_, origins[o], set->coords_,
+                 ep.routing_, origins[o], set->coords_,
                  static_cast<double>(max_direct), radius,
                  set->max_matching_distance_, params)) {
           direct_dest.push_back(d);
@@ -922,10 +952,10 @@ net::reply accessibility_ep::compute_experimental(
               static_cast<std::uint16_t>(acc::floor_walk_minutes(sec)));
         }
       } else if (max_direct > 0) {
-        for (auto const& [d, m] : acc::compute_direct(
-                 routing_, origins[o], set->coords_,
-                 static_cast<double>(max_direct), radius,
-                 set->max_matching_distance_, params)) {
+        for (auto const& [d, m] :
+             acc::compute_direct(ep.routing_, origins[o], set->coords_,
+                                 static_cast<double>(max_direct), radius,
+                                 set->max_matching_distance_, params)) {
           direct_dest.push_back(d);
           direct_min.push_back(m);
         }
@@ -1033,10 +1063,10 @@ net::reply accessibility_ep::compute_experimental(
               for (auto ci = 0U; ci != n_c; ++ci) {
                 auto const v = accv[(oi * n_p + pi) * n_c + ci];
                 if (csv) {
-                  fmt::format_to(std::back_inserter(out), "{},{},{},{},{:.17g}\n",
-                                 o, reducer->opportunity_names_[oi],
-                                 reducer->percentiles_[pi],
-                                 reducer->cutoffs_min_[ci], v);
+                  fmt::format_to(
+                      std::back_inserter(out), "{},{},{},{},{:.17g}\n", o,
+                      reducer->opportunity_names_[oi],
+                      reducer->percentiles_[pi], reducer->cutoffs_min_[ci], v);
                 } else {
                   row_sep();
                   fmt::format_to(
@@ -1071,7 +1101,8 @@ net::reply accessibility_ep::compute_experimental(
   }
 
   if (binary && journeys) {
-    out += acc::journey_file_end(jstats.emitted_, out.size() - acc::kJourneyHeaderBytes);
+    out += acc::journey_file_end(jstats.emitted_,
+                                 out.size() - acc::kJourneyHeaderBytes);
   }
   if (journeys) {
     utl::verify(jstats.bad() == 0U,
@@ -1085,11 +1116,12 @@ net::reply accessibility_ep::compute_experimental(
   if (!binary && !csv) {
     out += "]";
     if (journeys) {
-      fmt::format_to(std::back_inserter(out),
-                     R"(,"stats":{{"journeys":{},"directWalks":{},"legs":{},)"
-                     R"("rides":{},"digest":{{"sum":"{:016x}","xor":"{:016x}"}}}})",
-                     jstats.journeys_, jstats.direct_, jstats.legs_,
-                     jstats.rides_, jstats.sum_, jstats.xor_);
+      fmt::format_to(
+          std::back_inserter(out),
+          R"(,"stats":{{"journeys":{},"directWalks":{},"legs":{},)"
+          R"("rides":{},"digest":{{"sum":"{:016x}","xor":"{:016x}"}}}})",
+          jstats.journeys_, jstats.direct_, jstats.legs_, jstats.rides_,
+          jstats.sum_, jstats.xor_);
     }
     out += "}";
   }
@@ -1106,6 +1138,41 @@ net::reply accessibility_ep::compute_experimental(
         res);
   }
   return res;
+}
+
+}  // namespace
+
+net::reply dispatch_accessibility_compute(accessibility_ep const& ep,
+                                          net::route_request const& req) {
+  auto const raw = std::string_view{req.body()};
+  if (raw.find("experimentalRules") == std::string_view::npos &&
+      raw.find("\\u") == std::string_view::npos) {
+    return ep.compute(req);
+  }
+  auto val = json::value{};
+  try {
+    auto ec = boost::system::error_code{};
+    val = json::parse(raw, ec);
+    if (ec || !val.is_object()) {
+      return ep.compute(req);
+    }
+  } catch (...) {
+    return ep.compute(req);
+  }
+  auto const& body = val.as_object();
+  if (auto const* x = body.if_contains("experimentalRules");
+      x == nullptr || x->is_null() ||
+      (x->is_array() && x->as_array().empty())) {
+    return ep.compute(req);
+  }
+  auto const s = slot{*ep.in_flight_, ep.max_concurrent_};
+  if (!s.ok_) {
+    return overloaded(req, ep.max_concurrent_);
+  }
+  auto const deadline =
+      acc::clock_t_::now() +
+      std::chrono::seconds{ep.config_.get_accessibility().max_request_seconds_};
+  return compute_experimental(ep, req, body, deadline);
 }
 
 }  // namespace motis::ep

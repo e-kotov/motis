@@ -588,12 +588,6 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   auto const deadline =
       acc::clock_t_::now() + std::chrono::seconds{lim.max_request_seconds_};
   auto const body = parse_body(req);
-  // experimentalRules absent, null or an empty list: the stock path
-  if (auto const* x = body.if_contains("experimentalRules");
-      x != nullptr && !x->is_null() &&
-      !(x->is_array() && x->as_array().empty())) {
-    return compute_experimental(req, body, deadline);
-  }
 
   // --- destination set
   auto const set_id = string(body, "destinationSet", "");

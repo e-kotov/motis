@@ -2,16 +2,18 @@
 
 // Experimental rules of the accessibility search (off by default; see
 // tools/accessibility/README.md, "Experimental rules"). Everything here is
-// compiled into the library motis-accessibility-experimental (src/experimental),
-// which the executables link after motislib, so that the stock search, its
-// per-origin loops and the shared template code they use are compiled and
-// linked exactly as without the rules.
+// compiled into the library motis-accessibility-experimental
+// (src/experimental), which the executables link after motislib, so that the
+// stock search, its per-origin loops and the shared template code they use are
+// compiled and linked exactly as without the rules.
 
 #include <chrono>
 #include <cstdint>
 #include <span>
 #include <utility>
 #include <vector>
+
+#include "net/web_server/query_router.h"
 
 #include "geo/latlng.h"
 
@@ -93,3 +95,15 @@ std::vector<std::pair<std::uint32_t, std::int64_t>> compute_direct_seconds(
     osr_parameters const&);
 
 }  // namespace motis::accessibility
+
+namespace motis::ep {
+
+struct accessibility_ep;
+
+// Server dispatch for POST /api/experimental/accessibility: routes requests
+// without active `experimentalRules` directly to accessibility_ep::compute
+// without touching src/endpoints/accessibility.cc.
+net::reply dispatch_accessibility_compute(accessibility_ep const&,
+                                          net::route_request const&);
+
+}  // namespace motis::ep

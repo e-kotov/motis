@@ -1,7 +1,6 @@
 #pragma once
 
 #include <atomic>
-#include <chrono>
 #include <memory>
 
 #include "net/web_server/query_router.h"
@@ -9,10 +8,6 @@
 #include "motis/accessibility/destination_store.h"
 #include "motis/endpoints/routing.h"
 #include "motis/fwd.h"
-
-namespace boost::json {
-class object;
-}  // namespace boost::json
 
 namespace motis::ep {
 
@@ -30,11 +25,6 @@ struct accessibility_ep {
   net::reply prepare(net::route_request const&) const;
   net::reply list(net::route_request const&) const;
   net::reply compute(net::route_request const&) const;
-  // A request with `experimentalRules`: src/experimental/accessibility_endpoint.cc
-  net::reply compute_experimental(net::route_request const&,
-                                  boost::json::object const& body,
-                                  std::chrono::steady_clock::time_point
-                                      deadline) const;
 
   config const& config_;
   routing routing_;

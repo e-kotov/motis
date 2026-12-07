@@ -1,9 +1,10 @@
 // Experimental boardSlack60 rule: copies of the accessibility search of
 // include/motis/accessibility/search.h and src/accessibility/search.cc
 // (one_to_all_reuse, the Range-RAPTOR window steps, route_origin), with
-// Nigiri's raptor instantiated with BoardSlack = kBoardSlackMinutes. The
-// stock search is left untouched; this file is part of the library linked
-// after motislib. Keep the copies in step with the originals.
+// Nigiri's raptor_board_slack instantiated with BoardSlack =
+// kBoardSlackMinutes. The stock search is left untouched; this file is part of
+// the library linked after motislib. Keep the copies in step with the
+// originals.
 
 #include <algorithm>
 #include <array>
@@ -13,7 +14,7 @@
 #include "utl/verify.h"
 
 #include "nigiri/for_each_meta.h"
-#include "nigiri/routing/raptor/raptor.h"
+#include "nigiri/routing/raptor/raptor_board_slack.h"
 
 #include "motis/accessibility/experimental.h"
 
@@ -22,8 +23,10 @@ namespace n = nigiri;
 namespace motis::accessibility {
 namespace board_slack {
 
-// BoardSlack: Nigiri's experimental boarding slack in minutes (0 = stock).
-template <bool Preds = false, std::uint8_t BoardSlack = 0U, typename TT>
+// BoardSlack: Nigiri's experimental boarding slack in minutes (> 0).
+template <bool Preds = false,
+          std::uint8_t BoardSlack = kBoardSlackMinutes,
+          typename TT>
 nigiri::routing::raptor_state const& one_to_all_reuse(
     TT const& tt,
     nigiri::routing::query const& q,
@@ -31,8 +34,9 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
     bool const finish = true) {
   namespace n = nigiri;
   namespace r = nigiri::routing;
-  static_assert(BoardSlack == 0U || !kHasReusableOneToAll<TT>,
-                "the boarding slack needs the search with a reused state");
+  static_assert(BoardSlack > 0U && !kHasReusableOneToAll<TT>,
+                "the boarding slack needs positive BoardSlack and the search "
+                "with a reused state");
   constexpr auto kVias = n::via_offset_t{0U};
   auto const ns = [](auto const a, auto const b) {
     return static_cast<std::uint64_t>(
@@ -55,25 +59,25 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
                        std::chrono::round<std::chrono::days>(start_time) -
                        tt.internal_interval().from_)
                        .count()};
-  auto ra =
-      r::raptor<n::direction::kForward, false, kVias,
-                r::search_mode::kOneToAll, Preds, BoardSlack>{tt,
-                                           nullptr,
-                                           c.state_,
-                                           c.is_dest_,
-                                           c.is_via_,
-                                           c.dist_to_dest_,
-                                           q.td_dest_,
-                                           c.lb_,
-                                           q.via_stops_,
-                                           base,
-                                           q.allowed_claszes_,
-                                           q.require_bike_transport_,
-                                           q.require_car_transport_,
-                                           q.prf_idx_ == n::kWheelchairProfile,
-                                           q.no_compulsory_reservation_,
-                                           q.transfer_time_settings_,
-                                           q.prf_idx_};
+  auto ra = r::raptor_board_slack<n::direction::kForward, false, kVias,
+                                  r::search_mode::kOneToAll, Preds, BoardSlack>{
+      tt,
+      nullptr,
+      c.state_,
+      c.is_dest_,
+      c.is_via_,
+      c.dist_to_dest_,
+      q.td_dest_,
+      c.lb_,
+      q.via_stops_,
+      base,
+      q.allowed_claszes_,
+      q.require_bike_transport_,
+      q.require_car_transport_,
+      q.prf_idx_ == n::kWheelchairProfile,
+      q.no_compulsory_reservation_,
+      q.transfer_time_settings_,
+      q.prf_idx_};
   auto const worst_time_at_dest = start_time + q.max_travel_time_;
   auto const worst_at_dest = ra.to_delta(worst_time_at_dest);
   auto const t1 = clock_t_::now();
@@ -119,14 +123,14 @@ nigiri::routing::raptor_state const& one_to_all_reuse(
   return c.state_;
 }
 
-template <std::uint8_t BoardSlack = 0U>
+template <std::uint8_t BoardSlack = kBoardSlackMinutes>
 using range_raptor_for =
-    nigiri::routing::raptor<nigiri::direction::kForward,
-                            false,
-                            nigiri::via_offset_t{0U},
-                            nigiri::routing::search_mode::kOneToAll,
-                            false,
-                            BoardSlack>;
+    nigiri::routing::raptor_board_slack<nigiri::direction::kForward,
+                                        false,
+                                        nigiri::via_offset_t{0U},
+                                        nigiri::routing::search_mode::kOneToAll,
+                                        false,
+                                        BoardSlack>;
 
 template <typename Raptor>
 void make_range_raptor(nigiri::timetable const& tt,
@@ -194,7 +198,10 @@ void range_step(nigiri::timetable const& tt,
   }
 }
 
-template <bool kStats, typename T, typename Stats, std::uint8_t BoardSlack = 0U>
+template <bool kStats,
+          typename T,
+          typename Stats,
+          std::uint8_t BoardSlack = kBoardSlackMinutes>
 void route_origin(nigiri::timetable const& tt,
                   search_settings const& s,
                   std::span<nigiri::routing::offset const> starts,
@@ -230,10 +237,9 @@ void route_origin(nigiri::timetable const& tt,
   for (auto ii = 0U; ii != s.dep_count_; ++ii) {
     auto const di = s.range_ ? s.dep_count_ - 1U - ii : ii;
     auto* row_tt = w.tt_buf_.data() + static_cast<std::size_t>(di) * n_dests;
-    auto* row_tr =
-        with_transfers
-            ? w.tr_buf_.data() + static_cast<std::size_t>(di) * n_dests
-            : nullptr;
+    auto* row_tr = with_transfers ? w.tr_buf_.data() +
+                                        static_cast<std::size_t>(di) * n_dests
+                                  : nullptr;
     auto* row_via =
         with_via ? w.via_buf_.data() + static_cast<std::size_t>(di) * n_dests
                  : nullptr;
@@ -265,10 +271,10 @@ void route_origin(nigiri::timetable const& tt,
         .allowed_claszes_ = s.clasz_mask_,
     };
     auto const tk = clock_t_::now();
-    auto const fresh = (s.reuse_state_ || s.range_)
-                           ? n::routing::raptor_state{}
-                           : n::routing::one_to_all<n::direction::kForward>(
-                                 tt, nullptr, q);
+    auto const fresh =
+        (s.reuse_state_ || s.range_)
+            ? n::routing::raptor_state{}
+            : n::routing::one_to_all<n::direction::kForward>(tt, nullptr, q);
     if (s.range_) {
       if (!ra.has_value()) {
         make_range_raptor(tt, q, s.window_base_, rctx, ra);
@@ -279,13 +285,12 @@ void route_origin(nigiri::timetable const& tt,
     // reused search skips its finish pass.
     auto const& state =
         s.range_ ? w.range_out_
-                 : (s.reuse_state_
-                        ? (s.journeys_ && s.native_preds_
-                               ? one_to_all_reuse<true, BoardSlack>(
-                                     tt, q, rctx, s.target_stops_)
-                               : one_to_all_reuse<false, BoardSlack>(
-                                     tt, q, rctx, s.target_stops_))
-                        : fresh);
+                 : (s.reuse_state_ ? (s.journeys_ && s.native_preds_
+                                          ? one_to_all_reuse<true, BoardSlack>(
+                                                tt, q, rctx, s.target_stops_)
+                                          : one_to_all_reuse<false, BoardSlack>(
+                                                tt, q, rctx, s.target_stops_))
+                                   : fresh);
     auto tr = clock_t_::now();
     tm.kernel_ns_ += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(tr - tk).count());
@@ -299,8 +304,8 @@ void route_origin(nigiri::timetable const& tt,
             if (s.journeys_fault_ == "arrival-round") {
               p.arrival_[k][l].round_ ^= 1U;
             } else if (s.journeys_fault_ == "walk-from") {
-              p.walk_[k][l].from_ = n::location_idx_t{
-                  (to_idx(p.walk_[k][l].from_) + 1U) % n_loc};
+              p.walk_[k][l].from_ =
+                  n::location_idx_t{(to_idx(p.walk_[k][l].from_) + 1U) % n_loc};
             } else if (s.journeys_fault_ == "ride-transport") {
               p.ride_[k][l].t_ = n::transport_idx_t{
                   (to_idx(p.ride_[k][l].t_) + 1U) %
@@ -331,8 +336,8 @@ void route_origin(nigiri::timetable const& tt,
       // (same as the stock /api/v6/one-to-all endpoint).
       for (auto l = 0U; l != tt.n_locations(); ++l) {
         auto const f = n::routing::get_fastest_one_to_all_offsets(
-            tt, state, n::direction::kForward, n::location_idx_t{l},
-            start_time, s.max_transfers_);
+            tt, state, n::direction::kForward, n::location_idx_t{l}, start_time,
+            s.max_transfers_);
         if (f.k_ != std::numeric_limits<std::uint8_t>::max() &&
             f.duration_ >= 0 && f.duration_ <= s.max_travel_) {
           row_tt[l] = static_cast<tt_t>(f.duration_);
@@ -384,10 +389,10 @@ void route_origin(nigiri::timetable const& tt,
           continue;
         }
         if (s.journeys_) {
-          jc.check_base(l, static_cast<n::delta_t>(best - base_offset),
-                        best_k);
+          jc.check_base(l, static_cast<n::delta_t>(best - base_offset), best_k);
           if (s.compare_trees_) {
-            w.scan_jc_.check_base(l, static_cast<n::delta_t>(best - base_offset), best_k);
+            w.scan_jc_.check_base(
+                l, static_cast<n::delta_t>(best - base_offset), best_k);
           }
         }
         if constexpr (kStats) {

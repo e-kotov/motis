@@ -9,6 +9,7 @@
 
 #include "utl/set_thread_name.h"
 
+#include "motis/accessibility/experimental.h"
 #include "motis/endpoints/accessibility.h"
 #include "motis/endpoints/adr/geocode.h"
 #include "motis/endpoints/adr/reverse_geocode.h"
@@ -165,7 +166,7 @@ struct motis_instance {
                 });
       qr_.route("POST", "/api/experimental/accessibility",
                 [a](net::route_request const& req, bool) {
-                  return a->compute(req);
+                  return ep::dispatch_accessibility_compute(*a, req);
                 });
     }
 

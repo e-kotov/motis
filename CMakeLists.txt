@@ -180,7 +180,7 @@ target_link_libraries(motislib
 # without the rules (the linker keeps the first definition on the line).
 # Elsewhere (MSVC, Apple, other linkers, CMake < 3.29 which does not report
 # the linker) the library is linked normally and motis-accessibility has no
-# experimental command lines. The launcher expands response files.
+# experimental command lines. The launcher rewrites response files in place.
 if (UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$" AND
     CMAKE_CXX_COMPILER_LINKER_ID MATCHES "^(GNU|GNUgold|LLD|MOLD)$")
   set(MOTIS_EXPERIMENTAL_LINK_LAST ON)

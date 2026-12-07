@@ -426,8 +426,10 @@ Either rule can be used alone.
 Where the rules act:
 - `floorWalks` changes only the inputs of the search (the access offsets, the egress
   and direct-walk minutes).
-- `boardSlack60` changes the boarding test inside Nigiri's RAPTOR (`raptor`'s
-  `BoardSlack` template parameter, 0 by default). It cannot be expressed by adding
+- `boardSlack60` changes the boarding test inside Nigiri's separate
+  `raptor_board_slack` header (`nigiri/routing/raptor/raptor_board_slack.h`,
+  positive `BoardSlack` template parameter), leaving stock `raptor.h`
+  untouched. It cannot be expressed by adding
   2 minutes to the access offsets and footpaths: those times are also stored
   arrivals. Nigiri's one-to-all arrival of a round is the earlier of the vehicle
   arrival and the arrival after a transfer or footpath, and round 0 holds the access
@@ -438,12 +440,14 @@ Where the rules act:
   is the source without the rules. A request with `experimentalRules`, `route
   --experimental-rules` and `connectors`/`direct --seconds` are handed over once,
   at the start, to copies with the rules: `src/experimental/` (the search with
-  Nigiri's slack, the seconds walks, the endpoint's `compute`) and
-  `tools/accessibility/experimental.cc` (the command line, entered through the
-  linker option `--wrap=main`, so `main.cc` is unchanged). They are static
-  libraries that `cmake/link_last.sh` moves to the end of each executable's link
-  line, so template code they share with the stock code keeps the definitions the
-  linker took without them. Earlier layouts (the rules inside the stock files, as a
+  Nigiri's slack, the seconds walks, the endpoint dispatch and experimental
+  `compute`, entered from `motis_instance.h` so `src/endpoints/accessibility.cc`
+  is unchanged) and `tools/accessibility/experimental.cc` (the command line,
+  entered through the linker option `--wrap=main`, so `main.cc` is unchanged).
+  They are static libraries that `cmake/link_last.sh` moves to the end of each
+  executable's link line (rewriting response files in place), so template code
+  they share with the stock code keeps the definitions the linker took without
+  them. Earlier layouts (the rules inside the stock files, as a
   compile-time or a run-time branch) changed the stock per-origin loops' machine
   code, and the option-off endpoint became 3 to 8 % slower on 120 departures.
   Change the copies together with their originals. The link order and
