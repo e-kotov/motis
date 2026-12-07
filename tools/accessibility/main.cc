@@ -2467,13 +2467,9 @@ int cmd_route(args const& a) {
       .journeys_fault_ = journeys_fault,
       .window_base_ = window_base,
       .clasz_mask_ = clasz_mask};
-  // boardSlack60 runs the search compiled in its own translation unit
-  // (macc::route_origin_board_slack); the stock instantiations are unchanged.
-  auto worker_t = [&](auto const type_tag, auto const stats_tag,
-                      auto const board_slack_tag) {
+  auto worker_t = [&](auto const type_tag, auto const stats_tag) {
     using tt_t = std::decay_t<decltype(type_tag)>;
     constexpr auto kStats = decltype(stats_tag)::value;
-    constexpr auto kBoardSlack = decltype(board_slack_tag)::value;
     constexpr auto kUnreachableT = macc::search_worker<tt_t>::kUnreachableT;
     auto w = macc::search_worker<tt_t>{};
     w.resize(dep_count, n_dests, with_transfers, with_via);
@@ -2509,7 +2505,10 @@ int cmd_route(args const& a) {
       }
       auto const db = target_stops ? 0U : direct.begin_[o];
       auto const de = target_stops ? 0U : direct.begin_[o + 1U];
-      if constexpr (kBoardSlack) {
+      // boardSlack60: the search compiled in its own translation unit
+      // (macc::route_origin_board_slack); one instantiation of this loop per
+      // cell type and statistics setting keeps the stock search unchanged
+      if (board_slack) {
         macc::route_origin_board_slack(
             tt, settings, starts,
             std::span<std::uint32_t const>{direct.value_.data() + db, de - db},
@@ -2609,12 +2608,10 @@ int cmd_route(args const& a) {
   };
   auto worker = [&]() {
     auto const run = [&](auto const type_tag) {
-      if (board_slack) {
-        worker_t(type_tag, std::false_type{}, std::true_type{});
-      } else if (egress_stats) {
-        worker_t(type_tag, std::true_type{}, std::false_type{});
+      if (egress_stats) {
+        worker_t(type_tag, std::true_type{});
       } else {
-        worker_t(type_tag, std::false_type{}, std::false_type{});
+        worker_t(type_tag, std::false_type{});
       }
     };
     if (tt16) {

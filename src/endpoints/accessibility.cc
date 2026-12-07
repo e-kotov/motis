@@ -1055,19 +1055,15 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
   }
 
   // --- per origin
-  // The boardSlack60 rule runs the search compiled in its own translation
-  // unit (acc::route_origin_board_slack); the stock instantiation is the same
-  // as without the rule.
-  auto const run = [&](auto const type_tag, auto const board_slack_tag) {
+  auto const run = [&](auto const type_tag) {
     using T = std::decay_t<decltype(type_tag)>;
-    constexpr auto kBoardSlack = decltype(board_slack_tag)::value;
     constexpr auto kUnreachableT = acc::search_worker<T>::kUnreachableT;
     auto& w = thread_worker<T>();
     w.resize(static_cast<std::size_t>(dep_count), n_dests, with_transfers,
              with_via);
     w.jc_.st_ = acc::journey_stats{};
     auto tm = acc::search_timers{};
-    [[maybe_unused]] auto no_stats = std::false_type{};  // stats-free loop
+    auto no_stats = std::false_type{};  // unused by the stats-free loop
     auto starts = std::vector<n::routing::offset>{};
     auto direct_dest = std::vector<std::uint32_t>{};
     auto direct_min = std::vector<std::uint16_t>{};
@@ -1113,7 +1109,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
           direct_min.push_back(m);
         }
       }
-      if constexpr (kBoardSlack) {
+      // boardSlack60: the search compiled in its own translation unit
+      // (acc::route_origin_board_slack); one instantiation of this loop per
+      // cell type keeps the stock search compiled as without the rule
+      if (rules.board_slack_) {
         acc::route_origin_board_slack(tt, settings, starts, direct_dest,
                                       direct_min, egress, n_dests, w, tm);
       } else {
@@ -1244,16 +1243,10 @@ net::reply accessibility_ep::compute(net::route_request const& req) const {
     }
     jstats = w.jc_.st_;
   };
-  if (rules.board_slack_) {
-    if (tt16) {
-      run(std::uint16_t{}, std::true_type{});
-    } else {
-      run(std::uint8_t{}, std::true_type{});
-    }
-  } else if (tt16) {
-    run(std::uint16_t{}, std::false_type{});
+  if (tt16) {
+    run(std::uint16_t{});
   } else {
-    run(std::uint8_t{}, std::false_type{});
+    run(std::uint8_t{});
   }
 
   if (binary && journeys) {
